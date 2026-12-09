@@ -1,0 +1,5 @@
+test_local.py
+__pycache__/
+.env.local
+# 状态文件只提交密文(*.json.enc)，明文一律不进仓库
+data/*.json

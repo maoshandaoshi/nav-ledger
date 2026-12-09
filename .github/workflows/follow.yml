@@ -1,0 +1,165 @@
+name: daily-monitor
+
+on:
+  schedule:
+    # 主触发是外部调度器每 5 分钟 dispatch；cron 只作备份。
+    # 全天每 10 分钟一个触发点（UTC 周一~周六），gate 用 NY 时间挡掉休市段。
+    - cron: "*/10 * * * 1-6"
+    # 每周日保活：防止 60 天无活动被自动停用
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "query=单次查询(默认, 只推送不交易); session=长会话(90s 轮询+执行)"
+        required: false
+        default: "query"
+        type: choice
+        options:
+          - query
+          - session
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  # gate: 启动前自检，~15s，无并发组。结果经 outputs 传给 session。
+  gate:
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.mode == 'session'
+    runs-on: ubuntu-latest
+    outputs:
+      start:  ${{ steps.guard.outputs.start }}
+      action: ${{ steps.guard.outputs.action }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: python3 guard.py
+
+  # query: 手动单次查询。独立并发组；DATA_DIR 指向临时目录，不写仓库。
+  query:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'session'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: state-query
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      - name: Unlock state
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: python state_crypto.py decrypt
+
+      - name: Manual query (one-shot)
+        env:
+          MANUAL: "true"
+          DATA_DIR: /tmp/qdata
+          API_USER:           ${{ secrets.API_USER }}
+          API_PASS:           ${{ secrets.API_PASS }}
+          API_PUBKEY:         ${{ secrets.API_PUBKEY }}
+          API_PRIVKEY:        ${{ secrets.API_PRIVKEY }}
+          API_CONF:           ${{ secrets.API_CONF }}
+          STRATEGY_CONF:      ${{ secrets.STRATEGY_CONF }}
+          EXEC_KEY:           ${{ secrets.EXEC_KEY }}
+          EXEC_SECRET:        ${{ secrets.EXEC_SECRET }}
+          NOTIFY_URL:         ${{ secrets.NOTIFY_URL }}
+          NOTIFY_URL_2:       ${{ secrets.NOTIFY_URL_2 }}
+          NOTIFY_CHAT:        ${{ secrets.NOTIFY_CHAT }}
+        run: |
+          rm -rf /tmp/qdata && (cp -r data /tmp/qdata 2>/dev/null || mkdir -p /tmp/qdata)
+          rm -f /tmp/qdata/*.enc
+          python strategy_action.py --sid a --also b --observe --no-push --stagger 5,12
+          python alpaca_trade.py
+
+  # session: 长会话，内部按间隔轮询 + 执行。gate 崩溃时 fail-open 启动。
+  session:
+    needs: gate
+    if: "!cancelled() && (needs.gate.outputs.start == 'true' || needs.gate.result == 'failure')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    concurrency:
+      group: state-session
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      - name: Unlock state
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: python state_crypto.py decrypt
+
+      - name: Market session (poll loop)
+        env:
+          LOOP_INTERVAL: "90"
+          LOOP_JITTER: "5"
+          LOOP_STAGGER: "5,12"
+          LOOP_MAX_HOURS: "5"
+          GH_TOKEN:           ${{ github.token }}
+          API_USER:           ${{ secrets.API_USER }}
+          API_PASS:           ${{ secrets.API_PASS }}
+          API_PUBKEY:         ${{ secrets.API_PUBKEY }}
+          API_PRIVKEY:        ${{ secrets.API_PRIVKEY }}
+          API_CONF:           ${{ secrets.API_CONF }}
+          STRATEGY_CONF:      ${{ secrets.STRATEGY_CONF }}
+          EXEC_KEY:           ${{ secrets.EXEC_KEY }}
+          EXEC_SECRET:        ${{ secrets.EXEC_SECRET }}
+          NOTIFY_URL:         ${{ secrets.NOTIFY_URL }}
+          NOTIFY_URL_2:       ${{ secrets.NOTIFY_URL_2 }}
+          NOTIFY_CHAT:        ${{ secrets.NOTIFY_CHAT }}
+        run: python session.py
+
+      - name: Lock state
+        if: always()
+        continue-on-error: true
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: python state_crypto.py encrypt
+
+      - name: Commit state changes
+        if: always()
+        run: |
+          git config user.name  "state-bot"
+          git config user.email "state-bot@users.noreply.github.com"
+          git add -A data/ 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "no state change, skip commit"
+          else
+            git commit -m "chore: state sync $(date -u +'%F %T')"
+            git push \
+              || { git pull --rebase --autostash && git push; } \
+              || { git rebase --abort 2>/dev/null || true; git pull --no-rebase --no-edit -X ours && git push; }
+          fi
+
+  # keepalive: 周日保活，只需要仓库有活动。
+  keepalive:
+    needs: gate
+    if: needs.gate.outputs.action == 'keepalive'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Weekly keepalive commit
+        run: |
+          git config user.name  "state-bot"
+          git config user.email "state-bot@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keepalive" \
+            && git push -q origin HEAD:main || echo "[KEEPALIVE] nothing to push"
