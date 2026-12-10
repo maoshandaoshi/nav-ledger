@@ -198,22 +198,46 @@ def _alpaca_hdr():
 
 
 def px_of(syms: list) -> dict:
-    """批量取最新成交价（data.alpaca IEX）。失败返回 {}，不抛。"""
+    """批量取最新成交价（data.alpaca IEX）。失败返回 {}，不抛。
+
+    只取 latest trade 有个坑: IEX 在盘后/冷门票上常常没有成交, 该票直接缺失,
+    于是 b/c 这类"每天只取一次快照"的组合永远算不出贡献(日报里一排 "--")。
+    这里对缺价的票补一次 snapshot 的日线收盘价: 拿不到实时成交, 至少有个
+    当日收盘价, 比缺价强。两级都失败才放弃。
+    """
     import requests
     out = {}
     syms = [s for s in syms if s and s.upper() not in CASH_SYMS]
     if not syms:
         return out
+    syms = [s.upper() for s in syms][:100]
     try:
         r = requests.get("https://data.alpaca.markets/v2/stocks/trades/latest",
-                         params={"symbols": ",".join(syms[:100]), "feed": "iex"},
+                         params={"symbols": ",".join(syms), "feed": "iex"},
                          headers=_alpaca_hdr(), timeout=10)
         tr = (r.json() or {}).get("trades") or {}
         for s, t in tr.items():
             if t and t.get("p"):
                 out[s.upper()] = float(t["p"])
     except Exception:
-        return out
+        pass
+    miss = [s for s in syms if s not in out]
+    if miss:
+        try:
+            r = requests.get("https://data.alpaca.markets/v2/stocks/snapshots",
+                             params={"symbols": ",".join(miss), "feed": "iex"},
+                             headers=_alpaca_hdr(), timeout=10)
+            snaps = r.json() or {}
+            for s, sn in snaps.items():
+                if not isinstance(sn, dict):
+                    continue
+                px = ((sn.get("dailyBar") or {}).get("c")
+                      or (sn.get("prevDailyBar") or {}).get("c")
+                      or (sn.get("latestTrade") or {}).get("p"))
+                if px:
+                    out[str(s).upper()] = float(px)
+        except Exception:
+            pass
     return out
 
 
@@ -257,6 +281,13 @@ def update_strategy(st: dict, key: str, weights: dict, prices: dict,
     dc = a.setdefault("day_contrib", {"d": day, "v": {}})
     if dc.get("d") != day:                          # 跨日: 当日贡献归零
         dc = a["day_contrib"] = {"d": day, "v": {}}
+    # 先把当前持仓的票种零值建账: 否则 b/c 这种"每天只取一次快照"的组合,
+    # 第一次调用时 last_px 为空、跳过累计, 连键都不存在, 日报持仓表只能显示
+    # "--"(2026-12-10 用户反馈"除了 Alpaca 其他没有收益率"就是这个)。
+    # 建零值后显示 +0.00pt, 后续每轮正常累加。
+    for s in w:
+        contrib.setdefault(s, 0.0)
+        dc["v"].setdefault(s, 0.0)
     if last_w and last_px:
         ret = 0.0
         covered = 0.0

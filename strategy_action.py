@@ -404,21 +404,35 @@ def process(token: str, sid: str, observe: bool, no_push: bool):
     # 的是"日报变成了调仓信息"(2026-12-07 20:01 NY 事故)。这里抑制首轮推送:
     # rebalance=True 仍保留(alpaca_trade 靠它重设目标), 只是不推消息。
     cold_start = not (prev.get("weights") or {})
+    # 上次**真正推送出去**时的权重快照。合并窗口不能吞掉变化:
+    # 旧写法在 10 分钟窗口内只打印"本条合并"就丢掉 changes, 但 st["weights"]
+    # 已经前进, 下一轮 diff 拿新权重当基准 —— 那条变化永久丢失(2026-12-10
+    # GLD 15% 建仓没推送、Alpaca 却照常买入, 就是这条路径)。
+    # 现在窗口内只累计, 到点用 diff(pushed_w, 当前) 把所有积压一次补推。
+    pushed_w = prev.get("pushed_w") or prev.get("weights") or {}
+    # 冷启动(首轮读到第一份快照)不是"调仓", 直接把它当作"已推送的基准",
+    # 否则下一轮 diff 会拿空基准算出整个组合, 把建仓全量推给用户。
+    if cold_start:
+        pushed_w = trade_weights
     st = {"weights": trade_weights, "ts": pos["ts"],
           "fp": pos.get("fp") or prev.get("fp"),
-          "last_push": prev.get("last_push")}
-    if changes and not cold_start and not observe and not no_push:
-        now = time.time()
-        last = prev.get("last_push") or 0
-        if now - float(last) >= 600:            # 10 分钟内合并，避免连续调仓刷屏
-            # 正文只有变化行本身: 不再重复"策略 <编号> 调仓"(标题已有)，
-            # 也不带"当前 N 只"这类附带信息 —— 用户只要"多少调到多少"。
-            txt = "\n".join(changes[:25])
-            print("[PUSH] " + txt.replace("\n", " | "))
-            fa.push(f"策略 {sid} 调仓 {datetime.now(NY):%m-%d %H:%M}", txt)
-            st["last_push"] = now
-        else:
-            print("[PUSH] 10 分钟内已推过，本条合并")
+          "last_push": prev.get("last_push"),
+          "pushed_w": pushed_w}
+    if not cold_start and not observe and not no_push:
+        pending = _diff(pushed_w, trade_weights)   # 相对"上次推送"的全部未推变化
+        if pending:
+            now = time.time()
+            last = prev.get("last_push") or 0
+            if now - float(last) >= 600:           # 10 分钟窗口: 到点把积压一起推
+                # 正文只有变化行本身: 不再重复"策略 <编号> 调仓"(标题已有)，
+                # 也不带"当前 N 只"这类附带信息 —— 用户只要"多少调到多少"。
+                txt = "\n".join(pending[:25])
+                print("[PUSH] " + txt.replace("\n", " | "))
+                fa.push(f"策略 {sid} 调仓 {datetime.now(NY):%m-%d %H:%M}", txt)
+                st["last_push"] = now
+                st["pushed_w"] = trade_weights      # 只有真推出去才更新基准
+            else:
+                print(f"[PUSH] 10 分钟内已推过，{len(pending)} 项积压到下次推送")
     save_state(sid, st)
     print(f"[DONE] {sid}")
 
