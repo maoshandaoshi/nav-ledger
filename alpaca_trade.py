@@ -881,7 +881,8 @@ def _alpaca_hold_lines(details: list, equity: float) -> list:
       当日盈亏 = unrealized_intraday_plpc(当日相对昨收的持仓盈亏)
     比例用实际持仓市值/账户权益, 而不是尚未成交的目标权重。
     """
-    out = ["Alpaca 持仓（代码 比例 总盈亏 当日盈亏）"]
+    # 2026-12-11: 表头明确"账户成本口径", 避免被当成标的自身涨跌。
+    out = ["Alpaca 持仓（代码 比例 总盈亏 当日盈亏·账户成本口径）"]
     if not details:
         out.append("(无实际持仓)")
         return out
@@ -930,7 +931,12 @@ def _race_rows(equity: float):
         r3 = race3.load()
         race3.set_alpaca(r3, equity)
         race3.save(r3)
-        return race3, race3.rows(r3)
+        # 必须返回账本 dict, 不能返回 race3 模块: report_lines 要按
+        # r3["athletes"]["sa"/"sb"/"sc"] 取逐票贡献。2026-12-11 前这里
+        # 返回的是模块, isinstance(r3, dict)=False, getattr(模块,"athletes")
+        # 又是空 {} —— 于是三张策略持仓表的贡献列永远显示 "--", 用户反馈
+        # "策略还没有收益率"就是这条路径。测试里 FakeR3 是 dict 才一直没暴露。
+        return r3, race3.rows(r3)
     except Exception as e:
         print(f"[RACE3] 账本异常 {type(e).__name__}: {e}")
         return None, []
@@ -1010,14 +1016,30 @@ def report_lines(st: dict, latest: dict, equity: float) -> list:
     2026-12-09 用户指出旧版显示的是"标的自身涨跌"(三方同票同值), 不是
     各方真实盈亏, 已按上面口径改。其他内容(总资产/滑点/挂单/进度)不写。
     """
+    import race3
     out = []
     r3, rs = _race_rows(equity)
     if not rs:
         return ["(对战账本不可用, 本轮不比)"]
+    # 2026-12-11 用户要求: 每人给出"跟单账户自身的总收益率 + 当日收益率",
+    # 都不是标的涨跌。总收益 = nav/base-1(账户/净值口径); 当日 = 最近两条
+    # history 快照之比-1(账户净值当日变化, 含已了结成本)。没有昨日快照时
+    # 当日显示 "--", 绝不拿标的日涨幅冒充。
+    h = (r3 or {}).get("history") or []
     for x in rs:
-        out.append(f"{x['name']}{x['tag']} {x['ret']*100:+.2f}%")
+        day = None
+        if len(h) >= 2:
+            try:
+                p = float((h[-2] or {}).get(x["key"]) or 0)
+                c = float((h[-1] or {}).get(x["key"]) or 0)
+                if p > 0 and c > 0:
+                    day = c / p - 1
+            except Exception:
+                day = None
+        ds = f"当日 {day*100:+.2f}%" if day is not None else "当日 --"
+        out.append(f"{x['name']}{x['tag']} 共 {x['ret']*100:+.2f}%  {ds}")
     try:
-        ld = r3 and r3.lead(rs)
+        ld = race3.lead(rs)          # 模块级函数, 不依赖 r3 是 dict 还是模块
         if ld:
             out.append(f"{ld[0]} 领先 {ld[1]} {ld[2]*100:.2f} pt")
     except Exception:
@@ -1038,14 +1060,15 @@ def report_lines(st: dict, latest: dict, equity: float) -> list:
             pxs.setdefault(s, p)
     except Exception:
         pass
-    # 策略贡献取账本逐轮累计值(与净值同源), 不是日线重算
-    # r3 正常是 dict(账本); 某些测试/调用把它当模块传入, 用 getattr 兼容
+    # 策略贡献取账本逐轮累计值(与净值同源), 不是日线重算。
+    # r3 现在由 _race_rows 返回账本 dict; 保留模块兜底只为兼容旧测试 mock,
+    # 关键: 模块没有 athletes 属性, getattr 默认值 {} 会让贡献全变 "--"。
     if isinstance(r3, dict):
         athletes = r3.get("athletes") or {}
+    elif r3 is not None:
+        athletes = getattr(r3, "_blank", lambda: {})().get("athletes", {})
     else:
-        athletes = getattr(r3, "athletes", {}) if r3 else {}
-        if not isinstance(athletes, dict):
-            athletes = getattr(r3, "_blank", lambda: {})().get("athletes", {})
+        athletes = {}
 
     out += _alpaca_hold_lines(details, equity)
     # 各组合持仓: 每张表都是"当前组合 + 该票对净值的点数贡献"。c 号组合只在
@@ -1059,6 +1082,7 @@ def report_lines(st: dict, latest: dict, equity: float) -> list:
 
 def race_lines(st: dict, latest: dict, equity: float) -> list:
     """对战对比(日志/手动版): 同 report_lines 的口径, 额外带起点与金额。"""
+    import race3
     r3, rs = _race_rows(equity)
     if not rs:
         return ["(对战账本不可用)"]
@@ -1067,12 +1091,12 @@ def race_lines(st: dict, latest: dict, equity: float) -> list:
         out.append(f"{x['name']}{x['tag']} {x['base']:,.0f} → {x['nav']:,.0f} "
                    f"{x['ret']*100:+.2f}%")
     try:
-        ld = r3 and r3.lead(rs)
+        ld = race3.lead(rs)          # 模块级, 不依赖 r3 类型
         if ld:
             out.append(f"{ld[0]} 领先 {ld[1]} {ld[2]*100:.2f} pt")
     except Exception:
         pass
-    out.append(f"起点 {r3.T0 if r3 else ''}")
+    out.append(f"起点 {race3.T0}")
     return out
 
 

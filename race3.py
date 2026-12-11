@@ -349,6 +349,7 @@ def contrib_of(a: dict) -> tuple:
 
 
 def ret_of(a: dict) -> float | None:
+    """总收益率 = 当前净值 / 起点 - 1（账户/净值口径，非标的涨跌）。"""
     try:
         b, n = float(a.get("base") or 0), float(a.get("nav") or 0)
     except Exception:
@@ -356,6 +357,28 @@ def ret_of(a: dict) -> float | None:
     if b <= 0 or n <= 0:
         return None
     return n / b - 1
+
+
+def day_ret_of(st: dict, key: str) -> float | None:
+    """某选手的当日收益率 = 今日净值 / 上一交易日净值 - 1。
+
+    来源必须是账本 history 的相邻两条（mark() 同日覆盖, 所以 history
+    每项日期唯一）。这是账户/策略净值口径的当日收益 —— 不是任何标的
+    自身涨跌幅。用户 2026-12-11 要求日报给出"跟单的单日和总收益率"。
+    取不到相邻两日快照返回 None, 调用方显示 "--"。
+    """
+    h = st.get("history") or [] if isinstance(st, dict) else []
+    if len(h) < 2:
+        return None
+    try:
+        prev, cur = h[-2], h[-1]
+        a = float((prev or {}).get(key) or 0)
+        b = float((cur or {}).get(key) or 0)
+        if a <= 0 or b <= 0:
+            return None
+        return b / a - 1
+    except Exception:
+        return None
 
 
 # 2026-12-08 用户要求"基准实盘不需要看了": 展示从四方缩到三方。
