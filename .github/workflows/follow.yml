@@ -112,6 +112,10 @@ jobs:
         env:
           LOOP_INTERVAL: "90"
           LOOP_JITTER: "5"
+          # 2026-12-11 事件驱动加频: 检测到调仓后 3 轮临时压到 20s(仅常规时段)。
+          # 仓库 Variables 里把 LOOP_BOOST_ROUNDS 设为 0 即可一键关闭。
+          LOOP_BOOST_ROUNDS:   ${{ vars.LOOP_BOOST_ROUNDS || '3' }}
+          LOOP_BOOST_INTERVAL: ${{ vars.LOOP_BOOST_INTERVAL || '20' }}
           LOOP_STAGGER: "5,12"
           LOOP_MAX_HOURS: "5"
           GH_TOKEN:           ${{ github.token }}

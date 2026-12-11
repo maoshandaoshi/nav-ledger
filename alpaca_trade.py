@@ -309,35 +309,81 @@ def place_limit(sym, side, qty, px):
     return None
 
 
+def _parse_snapshot(s: dict) -> dict:
+    """把单票 snapshot JSON 解析成统一盘口字典。"""
+    q = s.get("latestQuote") or {}
+    bid = float(q.get("bp") or 0)
+    ask = float(q.get("ap") or 0)
+    lt = float((s.get("latestTrade") or {}).get("p") or 0)
+    dc = float((s.get("dailyBar") or {}).get("c") or 0)
+    # 无真实盘口时用最新价同时充当买卖价。
+    # 旧版 bid=min(lt,dc) ask=max(lt,dc) 会**伪造**一个 |最新价-收盘价|
+    # 的价差: 行情波动大时直接超过 MAX_SPREAD, 把整只票锁死
+    # (2026-10-16 MSTR/TEM 清理卖盘被伪价差挡了半小时)。
+    ref = lt or dc
+    if bid <= 0:
+        bid = min(ask, ref) if ask > 0 else ref
+    if ask <= 0:
+        ask = max(bid, ref) if bid > 0 else ref
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return {"ok": False}
+    return {"ok": True, "bid": bid, "ask": ask, "mid": (bid + ask) / 2,
+            "bid_sz": max(0, int(q.get("bs") or 0)),
+            "ask_sz": max(0, int(q.get("as") or 0)),
+            "t": str((s.get("latestTrade") or {}).get("t") or "")}
+
+
+SNAPSHOT_BATCH = 100            # 单次 symbols 上限(留足余量)
+
+
+def quotes_of(syms: list) -> dict:
+    """批量取盘口快照: 一次请求拿全部标的, 同一时点报价。
+
+    2026-12-11: 旧版 _order_one 逐票调 quote_of, 十几只票首末相差几十秒,
+    同一轮里"比信号价更便宜/更贵"的判断其实来自不同时点的行情, 而且每票
+    一次 HTTP。改为一轮一次批量请求(symbols=...&feed=iex), 消除时点漂移、
+    减少 API 调用; 返回 {sym: quote_dict}, 只含 ok=True 的票, 缺价票由
+    _order_one 回落到单票兜底(与旧行为一致)。
+    """
+    out = {}
+    todo = [s for s in dict.fromkeys(syms or []) if s]
+    for i in range(0, len(todo), SNAPSHOT_BATCH):
+        chunk = todo[i:i + SNAPSHOT_BATCH]
+        try:
+            r = SESSION.get(f"{DATA}/stocks/snapshots", headers=_hdr(),
+                            params={"symbols": ",".join(chunk), "feed": "iex"},
+                            timeout=15)
+            if r.status_code != 200:
+                continue
+            j = r.json() or {}
+            # 两种响应形态都兼容: {"snapshots": {...}} 包装版, 以及
+            # 直接 {sym: snapshot} 的扁平版(race3.px_of 按后者写)。
+            snap = j.get("snapshots") if isinstance(j.get("snapshots"), dict) else j
+            for sym in chunk:
+                s = snap.get(sym)
+                if not s:
+                    continue
+                p = _parse_snapshot(s)
+                if p["ok"]:
+                    out[sym] = p
+        except Exception as e:
+            print(f"[QUOTES-ERR] {e}")
+    return out
+
+
 def quote_of(sym) -> dict:
-    """返回 {bid, ask, mid, bid_sz, ask_sz, ok}。
-    bid_sz/ask_sz = 盘口可见股数(IEX latestQuote 的 bs/as), 0 表示未知。"""
+    """单票盘口(兜底/兼容入口)。返回 {bid, ask, mid, bid_sz, ask_sz, ok}。
+    bid_sz/ask_sz = 盘口可见股数(IEX latestQuote 的 bs/as), 0 表示未知。
+
+    保留原单票端点: 新目标到来时 arrival(滑点统计基准)仍从这里取值,
+    用户明确禁止改统计口径, 所以这条路径一字不动, 只共用解析函数。
+    """
     try:
         r = SESSION.get(f"{DATA}/stocks/{sym}/snapshot",
                         headers=_hdr(), params={"feed": "iex"}, timeout=15)
         if r.status_code != 200:
             return {"ok": False}
-        s = r.json()
-        q = s.get("latestQuote") or {}
-        bid = float(q.get("bp") or 0)
-        ask = float(q.get("ap") or 0)
-        lt = float((s.get("latestTrade") or {}).get("p") or 0)
-        dc = float((s.get("dailyBar") or {}).get("c") or 0)
-        # 无真实盘口时用最新价同时充当买卖价。
-        # 旧版 bid=min(lt,dc) ask=max(lt,dc) 会**伪造**一个 |最新价-收盘价|
-        # 的价差: 行情波动大时直接超过 MAX_SPREAD, 把整只票锁死
-        # (2026-10-16 MSTR/TEM 清理卖盘被伪价差挡了半小时)。
-        ref = lt or dc
-        if bid <= 0:
-            bid = min(ask, ref) if ask > 0 else ref
-        if ask <= 0:
-            ask = max(bid, ref) if bid > 0 else ref
-        if bid <= 0 or ask <= 0 or ask < bid:
-            return {"ok": False}
-        return {"ok": True, "bid": bid, "ask": ask, "mid": (bid + ask) / 2,
-                "bid_sz": max(0, int(q.get("bs") or 0)),
-                "ask_sz": max(0, int(q.get("as") or 0)),
-                "t": str((s.get("latestTrade") or {}).get("t") or "")}
+        return _parse_snapshot(r.json() or {})
     except Exception as e:
         print(f"[QUOTE-ERR] {sym}: {e}")
         return {"ok": False}
@@ -468,8 +514,12 @@ def cancel_and_confirm(sym: str, wait_s: float = 4.0) -> str:
 
 
 def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
-               now_ny, equity: float):
-    """把 sym 对齐到 desired 股。含撤单确认 + 挂单前复查, 保证不会重复下单。"""
+               now_ny, equity: float, quotes: dict | None = None):
+    """把 sym 对齐到 desired 股。含撤单确认 + 挂单前复查, 保证不会重复下单。
+
+    quotes = execute() 在一轮开头批量取到的同一点盘口; 缺该票时回落到
+    单票 quote_of(兼容旧行为/测试), 不改变任何定价与军规。
+    """
     # 撤单结果不明的在途单: 宁可这轮不动, 也不冒叠单的风险
     if (st.get("pending") or {}).get(sym, {}).get("stuck"):
         print(f"[PENDING] {sym} 在途单状态不明, 本轮不挂新单")
@@ -482,7 +532,9 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
             print(f"[CANCEL] {sym} 已到位({cur}), 撤残余挂单 -> {res}")
         return
 
-    q = quote_of(sym)
+    q = (quotes or {}).get(sym)
+    if q is None:
+        q = quote_of(sym)          # 批量缺价 -> 单票兜底(旧行为)
     if not q["ok"]:
         print(f"[SKIP] {sym}: 无有效报价")
         return
@@ -698,6 +750,11 @@ def execute(st: dict, now_ny, equity: float):
             work[sym] = 0
             print(f"[CLEANUP] {sym} 不在同步目标中, 计划清仓 {held[sym]} 股")
 
+    # 2026-12-11: 一轮一次批量取全部待处理标的的盘口, 同一点报价。
+    # 逐票取价会让十几只票的首末行情差几十秒, "更便宜/更贵"三态判断失真。
+    quotes = quotes_of(list(work))
+    print(f"[EXEC] 批量盘口 {len(quotes)}/{len(work)} 票, 同一时点")
+
     for sym in sorted(work):
         # 只有"撤单结果不明"的在途单才暂停挂新单; 正常在途单交给 _order_one
         # 走阶梯重挂。旧版一律跳过 -> 挂单永远停在初始价 (2026-10-16 NEM 买单
@@ -707,7 +764,7 @@ def execute(st: dict, now_ny, equity: float):
             print(f"[PENDING] {sym} 在途单状态不明({p.get('side')} "
                   f"{p.get('qty')}@{p.get('px')}), 本轮跳过")
             continue
-        _order_one(st, sym, work[sym], held, oo, now_ny, equity)
+        _order_one(st, sym, work[sym], held, oo, now_ny, equity, quotes=quotes)
 
 
 def fast_scan(st: dict, now_ny, equity: float) -> int:

@@ -22,12 +22,20 @@ b/c 不参与轮询, 只在发日报前补取一次(alpaca_trade.refresh_strateg
 唯一硬要求: 间隔不能是固定 90s —— 固定周期是脚本特征。实际间隔 =
 基准 + U(-5,5), 即 85~95s(盘前/盘后 175~185s), 每轮重新抽一次。
 
+2026-12-11 事件驱动加频: 检测到权重实质变化(latest.json 的 rebalance=True)
+后的若干轮, 只在常规时段把间隔临时压到 BOOST_INTERVAL, 抓全大调仓的
+中间态 —— 一次大调仓若只在 90 秒后看到一次快照, 会被压成单一 arrival。
+盘前/盘后仍保持 180s, 不让请求量翻倍; 加频轮数有上限, 不会持续高频。
+
 环境变量:
   LOOP_INTERVAL   基准间隔秒数 (默认 90)
   LOOP_JITTER     间隔抖动幅度秒 (默认 5 -> 85~95s)
   LOOP_MAX_HOURS  单次会话最长小时数 (默认 5, GitHub 单任务上限 6h)
   LOOP_MAX_ITER   仅跑 N 轮后退出 (测试用)
+  LOOP_BOOST_ROUNDS   调仓后加频轮数 (默认 3, 0=关闭)
+  LOOP_BOOST_INTERVAL 加频间隔秒数 (默认 20)
 """
+import json
 import os
 import random
 import subprocess
@@ -48,6 +56,9 @@ INTERVAL_EXT = int(os.environ.get("LOOP_INTERVAL_EXT", "180"))
 JITTER = float(os.environ.get("LOOP_JITTER", "5"))
 MAX_SECONDS = float(os.environ.get("LOOP_MAX_HOURS", "5")) * 3600
 MAX_ITER = int(os.environ.get("LOOP_MAX_ITER", "0"))
+BOOST_ROUNDS = int(os.environ.get("LOOP_BOOST_ROUNDS", "3"))
+BOOST_INTERVAL = float(os.environ.get("LOOP_BOOST_INTERVAL", "20"))
+LATEST_FILE = os.path.join(os.environ.get("DATA_DIR", "data"), "latest.json")
 # 监控窗 = 美股 23/5(2026-12-06 起 SEC 批准): 周日 21:00 → 周五 20:00 NY,
 # 每天 20:00-21:00 休市 1 小时。旧版 4:00-20:00 只覆盖日间, 新增的隔夜
 # (21:00→次日 4:00 = 北京 10:00-17:00)完全漏掉 —— 策略隔夜调仓检测不到。
@@ -64,10 +75,36 @@ def monitor_open(dt: datetime) -> bool:
     return not (20 * 60 <= t < 21 * 60)     # 周一~周四: 仅 20-21 休市
 
 
-def interval_now(dt: datetime) -> float:
-    """常规时段基准 90s, 盘前/盘后基准 180s; 每次调用都重新抽抖动"""
-    base = INTERVAL if dtime(9, 30) <= dt.time() < dtime(16, 0) else INTERVAL_EXT
-    return max(15.0, base + random.uniform(-JITTER, JITTER))
+def is_regular(dt: datetime) -> bool:
+    """常规竞价时段 9:30-16:00(与 alpaca_trade.regular_hours 同口径)"""
+    return dtime(9, 30) <= dt.time() < dtime(16, 0)
+
+
+def interval_now(dt: datetime, boost: int = 0) -> float:
+    """常规时段基准 90s, 盘前/盘后基准 180s; 每次调用都重新抽抖动。
+
+    boost > 0 且处于常规时段时, 临时改用 BOOST_INTERVAL 并收窄抖动,
+    避免 20s 基准被 ±5s 抖成 15~25s(下限还会被 max(15) 截断)。
+    """
+    regular = is_regular(dt)
+    base = INTERVAL if regular else INTERVAL_EXT
+    jit = JITTER
+    if boost > 0 and regular:
+        base, jit = BOOST_INTERVAL, JITTER * 0.4
+    return max(15.0, base + random.uniform(-jit, jit))
+
+
+def rebalance_seen() -> bool:
+    """本轮是否检测到权重实质变化。
+
+    latest.json 每轮由 strategy_action.py 重写, rebalance 只在"权重真变了"
+    (或首轮初始化)时为 True, 所以读它等价于拿到本轮调仓事件, 不用另发请求。
+    """
+    try:
+        with open(LATEST_FILE, encoding="utf-8") as f:
+            return bool(json.load(f).get("rebalance"))
+    except Exception:
+        return False
 
 
 def run_step(script: str, args: list | None = None):
@@ -125,6 +162,7 @@ def run_round(full: bool = True):
 def main():
     t0 = time.time()
     rnd = 0
+    boost = 0
     print(f"[SESSION] 启动 {datetime.now(NY):%F %H:%M:%S} NY  "
           f"interval={INTERVAL}s max={MAX_SECONDS/3600:.1f}h")
 
@@ -164,6 +202,10 @@ def main():
 
         rnd += 1
         run_round()
+        if rebalance_seen():
+            boost = BOOST_ROUNDS
+            print(f"[SESSION] 本轮检测到调仓, 后续 {boost} 轮临时加频 "
+                  f"(仅常规时段)", flush=True)
 
         if MAX_ITER and rnd >= MAX_ITER:
             print(f"[SESSION] 达到测试轮数 {MAX_ITER}, 退出")
@@ -172,10 +214,15 @@ def main():
             print(f"[SESSION] 达到时长上限 {MAX_SECONDS/3600:.1f}h, 退出")
             break
 
-        slp = interval_now(datetime.now(NY))
-        nxt = datetime.now(NY) + timedelta(seconds=slp)
+        now2 = datetime.now(NY)
+        slp = interval_now(now2, boost)
+        boosted = boost > 0 and is_regular(now2)
+        if boosted:
+            boost -= 1        # 只有真正加频的轮次才消耗额度
+        nxt = now2 + timedelta(seconds=slp)
         print(f"[SESSION] 第 {rnd} 轮完成, {slp:.1f}s 后继续 "
-              f"(下次 {nxt:%H:%M:%S} NY)", flush=True)
+              f"(下次 {nxt:%H:%M:%S} NY){' [加频]' if boosted else ''}"
+              f"{' 剩余加频 ' + str(boost) if boost else ''}", flush=True)
         time.sleep(slp)
 
 
