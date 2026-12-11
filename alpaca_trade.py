@@ -522,6 +522,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     """
     # 撤单结果不明的在途单: 宁可这轮不动, 也不冒叠单的风险
     if (st.get("pending") or {}).get(sym, {}).get("stuck"):
+        _note_skip(st, sym, "stuck")
         print(f"[PENDING] {sym} 在途单状态不明, 本轮不挂新单")
         return
     cur = held.get(sym, 0)
@@ -536,6 +537,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     if q is None:
         q = quote_of(sym)          # 批量缺价 -> 单票兜底(旧行为)
     if not q["ok"]:
+        _note_skip(st, sym, "no-quote")
         print(f"[SKIP] {sym}: 无有效报价")
         return
     # 盘前/盘后行情来自 IEX 免费源, IEX 自身只有 8:00-9:30 / 16:00-17:00
@@ -549,6 +551,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
             lt = datetime.fromisoformat(ts)
             age_min = (now_ny - lt.astimezone(NY_TZ)).total_seconds() / 60
             if age_min > 10:
+                _note_skip(st, sym, "stale-quote")
                 print(f"[SKIP] {sym}: 盘前/盘后报价陈旧 {age_min:.0f} 分钟"
                       f"(IEX 无成交), 本轮不下单")
                 return
@@ -556,6 +559,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
             pass
     mid, spread = q["mid"], (q["ask"] - q["bid"]) / max(q["mid"], 1e-9)
     if spread > MAX_SPREAD:
+        _note_skip(st, sym, "spread")
         _warn_once(st, sym, f"{sym} 盘口价差 {spread*100:.1f}% 过大"
                             f"(bid={q['bid']:.2f} ask={q['ask']:.2f}), 本轮跳过")
         return
@@ -573,6 +577,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
 
     adv = adv_dollars(sym)
     if adv > 0 and notional > adv * MAX_ADV_PART:
+        _note_skip(st, sym, "adv")
         _warn_once(st, sym, f"{sym} 订单金额 ${notional:,.0f} 超过其30日均"
                             f"成交额的10% (${adv:,.0f}), 跳过")
         return
@@ -612,14 +617,27 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     qty = min(qty, qty_cap)
     if qty <= 0:
         return
+    # 本单股数硬上限: 拆单上限 + 现金上限都要一路带到"挂单前复查",
+    # 否则复查里用 abs(remaining_now) 重新算 qty 会把缩放后的数量放大回去。
+    hard_cap = qty_cap
 
-    # ---- 购买力预检(避免 403 刷屏与无效重试) ----
+    # ---- 购买力: 现金不足时按可用资金先建部分, 不再整单跳过 ----
+    # 2026-12-12 修复③: 旧版整单 return, 调仓时买单先撞上现金不足被静默跳过
+    # (_warn_once 每票每天只打一次日志、不推送), 且卖出单还没成交, 于是该票
+    # 长期跟不上。零手续费下部分建仓不增加成本, 剩余由下一轮 / 快扫复查补。
+    # "不超可用现金"仍是硬约束, 只是改成缩量而不是作废整笔。
     if side == "buy":
         cash = st.get("_cash")
         if cash is not None and qty * px > cash * 0.98:
-            _warn_once(st, sym, f"{sym} 买入 ${qty * px:,.0f} 超过可用现金 "
-                                f"${cash:,.0f}, 本轮跳过")
-            return
+            afford = int(cash * 0.98 / px) if px > 0 else 0
+            if afford <= 0:
+                _note_skip(st, sym, "cash")
+                print(f"[SKIP] {sym}: 可用资金不足, 本轮不建仓(下轮重试)")
+                return
+            print(f"[CASH-CAP] {sym} 现金不足, 先建 {afford}/{qty} 股, "
+                  f"剩余下轮补")
+            qty = min(qty, afford)
+            hard_cap = min(hard_cap, afford)
 
     exist = oo.get(sym)
     if exist and exist.get("side") == side:
@@ -631,6 +649,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         res = cancel_and_confirm(sym)
         if res != "cancelled":
             # 旧单成交中/撤不掉: 绝不叠加新单, 交给下一轮重新对账
+            _note_skip(st, sym, "cancel")
             print(f"[EXEC] {sym} 旧单撤销结果={res}, 本轮不挂新单")
             return
 
@@ -638,10 +657,12 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     held_now = positions_map()
     oo_now = open_orders()
     if oo_now is None:
+        _note_skip(st, sym, "abort")
         print(f"[EXEC-ABORT] {sym} 复查时 open_orders 查询失败, 本轮不挂新单")
         return
     oo_syms = {o["symbol"] for o in oo_now}
     if sym in oo_syms:
+        _note_skip(st, sym, "open-order")
         print(f"[EXEC] {sym} 撤单后仍有挂单存在, 本轮跳过")
         return
     cur_now = held_now.get(sym, 0)
@@ -653,7 +674,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         print(f"[EXEC] {sym} 撤单期间方向反转({remaining:+d}->{remaining_now:+d}), "
               f"本轮跳过")
         return
-    qty = min(abs(remaining_now), qty_cap,
+    qty = min(abs(remaining_now), hard_cap,
               max(cur_now, 0) if side == "sell" else abs(remaining_now))
     if qty <= 0:
         return
@@ -736,6 +757,7 @@ def execute(st: dict, now_ny, equity: float):
         print("[EXEC-ABORT] open_orders 查询失败, 本轮不执行任何订单(fail-closed)")
         return
     oo = {o["symbol"]: o for o in oo_raw}
+    st["skip_reasons"] = {}      # 每轮重置: 只反映本轮未下单的原因
 
     held = positions_map()
     st["_cash"] = float((account() or {}).get("cash") or 0)
@@ -755,16 +777,51 @@ def execute(st: dict, now_ny, equity: float):
     quotes = quotes_of(list(work))
     print(f"[EXEC] 批量盘口 {len(quotes)}/{len(work)} 票, 同一时点")
 
-    for sym in sorted(work):
+    # ---- 2026-12-12 修复①: 目标股数被"瞬时缺价"永久钉死为 0 ----
+    # 新信号到来时 main() 逐票取 arrival, 某票若当时盘口取不到价, 就会
+    # 把 desired_qty 写成 0; 之后 rebalance=False 的轮次不再重算目标股数,
+    # 于是该票**永远不建仓**: 调仓推送照发, 但一笔订单都不会提交, 价格越走越远。
+    # 这里用本轮批量报价补齐(碎片门槛不变); 不动 arrival / 净值 / 日报口径。
+    dq = st.setdefault("desired_qty", {})
+    for sym, w in targets.items():
+        if dq.get(sym, 0) > 0:
+            continue
+        q = quotes.get(sym) or quote_of(sym)
+        if not q.get("ok"):
+            continue
+        notional = equity * float(w) / 100.0
+        px = q["mid"]
+        if px <= 0 or notional < MIN_ORDER_NOTIONAL:
+            continue
+        n = _qty_of(notional, px)
+        if n > 0:
+            dq[sym] = n
+            work[sym] = n
+            print(f"[RECALC] {sym} 建仓时缺价漏配, 本轮按当前盘口补齐目标股数")
+
+    # ---- 2026-12-12 修复②: 先卖后买 ----
+    # 旧版 sorted(work) 按字母序, C 开头的建仓票排在清仓票前面, 买单先撞上
+    # 现金不足被整单跳过; 卖出单排在后面才释放现金。先处理卖出/减仓/清仓,
+    # 让同一轮(以及快扫复查轮)里现金尽快回笼, 买单才有机会成交。
+    def _prio(sym):
+        return (0 if work[sym] < held.get(sym, 0) else 1, sym)
+
+    for sym in sorted(work, key=_prio):
         # 只有"撤单结果不明"的在途单才暂停挂新单; 正常在途单交给 _order_one
         # 走阶梯重挂。旧版一律跳过 -> 挂单永远停在初始价 (2026-10-16 NEM 买单
         # 115.21 挂了一下午没重定价, 收盘零成交, 5.6 万美金现金干看着)。
         p = st["pending"].get(sym) or {}
         if p.get("stuck"):
+            _note_skip(st, sym, "stuck")
             print(f"[PENDING] {sym} 在途单状态不明({p.get('side')} "
                   f"{p.get('qty')}@{p.get('px')}), 本轮跳过")
             continue
         _order_one(st, sym, work[sym], held, oo, now_ny, equity, quotes=quotes)
+
+    sk = st.get("skip_reasons") or {}
+    if sk:
+        print(f"[EXEC-SKIP] 本轮未提交订单 {len(sk)} 票: " + ", ".join(
+            f"{s}={r}" for s, r in sorted(sk.items())))
 
 
 def fast_scan(st: dict, now_ny, equity: float) -> int:
@@ -797,6 +854,16 @@ def _warn_once(st: dict, sym: str, msg: str):
                     if k.split(":")[-1] >= f"{datetime.now(NY_TZ):%F}"}
     # 只记日志不推送: 用户约定只有"调仓"和"日报"两类消息(2026-10-17)
     print(f"[LIQ-WARN] {msg}")
+
+
+def _note_skip(st: dict, sym: str, reason: str):
+    """2026-12-12: 把"本轮没下单"的原因记进状态, 每轮汇总打一行日志。
+
+    旧版这些跳过只走 _warn_once(每票每天一次、且不推送), 用户从手机端
+    完全看不到"为什么调仓推送了却没订单"。这里只做可观测, 不新增推送类型,
+    不改收益/净值/日报口径; 标的名在 CI 下仍由 logutil 打码。
+    """
+    st.setdefault("skip_reasons", {})[sym] = reason
 
 
 def collect_fills(st: dict, now_ny):
