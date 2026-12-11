@@ -146,6 +146,7 @@ _KEEP = {
     "PCT", "USD", "USDT", "HKD", "CNH", "CASH", "ETF", "ADV", "API", "URL",
     "JSON", "ID", "OK", "NA", "NONE", "TRUE", "FALSE", "ALL", "AND", "NOT",
     "SEC", "ADJ", "MAX", "MIN", "N", "PT",
+    "SPLIT", "FAST", "SCAN", "TAKE", "WAIT", "YIELD",
 }
 
 

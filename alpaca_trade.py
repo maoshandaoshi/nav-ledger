@@ -96,53 +96,31 @@ def _qty_of(notional: float, px: float) -> int:
     return max(int(round(q)) if PRECISE_QTY else int(q), 0)
 
 
-EP1_MIN, EP2_MIN, EP3_MIN = 5.0, 10.0, 15.0   # 阶梯切换时刻(分钟)
-CHASE_CAP = 0.006          # 追价封顶: 到达价 ±0.6%
-DESPERATE_MIN = 45.0       # 超过此分钟数进入"必须完成"模式
-DESPERATE_CAP = 0.015      # 疯狂上限 ±1.5%
 MAX_SPREAD = 0.03          # 盘口价差 > 3% 跳过
 MAX_ADV_PART = 0.10         # 订单金额 > ADV 10% 跳过
 REPLACE_EPS = 0.001         # 现有挂单价格与新价差 <0.1% 时不重挂(保队列)
-# 2026-12-09 降换手(用户确认"改 2 就行"): 440 笔/20x 换手是落后主因,
-# 而滑点统计本身有利。下面两个门槛只压"碎片买入"和"买进又清掉"的往返,
-# 不动撤单确认/清仓/在途单阶梯重挂等交易军规。
+# 2026-12-09 降换手(用户确认"改 2 就行"): 碎片买入门槛保留。
 MIN_ORDER_NOTIONAL = 200.0   # 单票目标金额 < $200 不建仓(小本金上的碎片)
-NEW_ENTRY_CONFIRM_MIN = 10.0 # 新标的先观察 10 分钟再买, 滤掉瞬时调仓往返
-STALE_REFRESH_MIN = 60.0    # 信号超过 60 分钟视为陈旧: 到达价刷新为当前中间价,
-                            # 否则追价封顶钉在陈旧价格上(周末/会话中断后
-                            # 买单永远成交不了)。每 60 分钟最多刷新一次。
+STALE_REFRESH_MIN = 60.0    # 信号超过 60 分钟视为陈旧: arrival 刷新为当前
+                            # 中间价, 否则锚点钉在几天前的价格上(周末/会话
+                            # 中断后判断失真)。每 60 分钟最多刷新一次。
 
-# ---- 2026-12-11 跟单执行优化 ---------------------------------
-# 目标: 最大化 (R_alpaca - 基准)。只改"如何更快更准地到达既定目标权重",
-#       不碰净值/账本/日报口径, 不改目标权重与风险特征, 不动交易军规。
-# 三项均 env 可一键回退(设 0 即旧行为), 便于对照验证。
-#
-# 1) 陈旧到达价锁死挂单: CHASE_CAP/floor 相对 arrival, 而 arrival 只在
-#    信号满 60 分钟才刷新。趋势行情里价格走 2~3% 后, 买单的 cap 仍钉在
-#    几天前的低价、卖单的 floor 反而高于现价 -> 挂单长期不成交 -> 实际
-#    持仓系统性低配(真实账本: 基准上涨日 alpaca 平均少赚 0.185pt)。
-#    价格漂移超阈值即刷新, 解封追价上限, 不增加挂单笔数。
-ARRIVAL_DRIFT = _fenv("ARRIVAL_DRIFT", 0.008)          # mid 偏离 arrival >0.8%
-ARRIVAL_REFRESH_GAP = _fenv("ARRIVAL_REFRESH_GAP", 5.0)  # 刷新最小间隔(分钟)
-#
-# 2) 方向感知加速: 价格朝不利方向走(买单在涨/卖单在跌)时加快阶梯推进,
-#    更快到位、少吃趋势段; 横盘或朝有利方向时保持被动挂单继续赚点差
-#    (真实账本滑点为正: 买 +0.158% / 卖 +0.096%, 累计 +$2644)。
-#    只调整追价节奏, 不改挂单数量与目标权重。
-CHASE_ACCEL = _fenv("CHASE_ACCEL", 2.0)                # 1.0 = 关闭加速
-CHASE_ACCEL_DRIFT = _fenv("CHASE_ACCEL_DRIFT", 0.003)  # 触发加速的漂移
-#    反向(有利)可选放慢阶梯多赚半个点差, 但组合多为 3x 杠杆 ETF, 踏空
-#    成本(无上限)远大于点差(封顶), 故默认关闭, 只留作 A/B 对照开关。
-CHASE_DECEL = _fenv("CHASE_DECEL", 1.0)                # <1.0 才启用减速
-#
-# 3) 精确配置: int() 向下取整让每票平均少配半股, 累积成额外现金拖累。
-PRECISE_QTY = _fenv("PRECISE_QTY", 1.0)                # 0 = 回退 int()
-#
-# 4) 新标的 10 分钟观察期的强趋势豁免: 观察期本意是滤"加进来又马上清掉"
-#    的瞬时往返, 但强趋势里等满 10 分钟会踏空一大段(盈利少赚)或追在更高
-#    价(亏损放大)。价格已明显上涨时提前建仓; 横盘/回落继续观察(还能买更
-#    便宜), 降换手初衷保留。0 = 关闭豁免, 回到固定 10 分钟。
-CONFIRM_TREND_SKIP = _fenv("CONFIRM_TREND_SKIP", 0.005)
+# ---- 2026-12-11 跟单执行算法(用户指定) --------------------------------
+# 唯一锚点 = 信号到达价 arrival(统计基准, 一字不改)。三态决策:
+#   take  当前价不比信号价差 -> 立刻挂可成交价吃单
+#   wait  当前价更差         -> 挂"比信号价有利"的限价单, 等 PATIENT_MIN 分钟
+#   yield 等满仍没成交       -> 让步到对手价(贴当下盘口, 不是追高杀低)
+# 零手续费 + API 下单快: 允许拆单, 盘口好价股数不足时只吃那部分,
+# 剩余继续挂; 单轮内做多次快速复查, 扫到好价马上成交。
+# 不碰净值/账本/日报口径, 不改目标权重与风险特征, 不动交易军规。
+PATIENT_MIN = _fenv("PATIENT_MIN", 10.0)          # 挂有利限价的等待窗口(分钟)
+GOOD_EPS = _fenv("GOOD_EPS", 0.0005)              # "更有利"判定的最小幅度
+FAST_SCAN_ROUNDS = _fenv("FAST_SCAN_ROUNDS", 4)   # 单轮内快速复查次数, 0=关闭
+FAST_SCAN_GAP = _fenv("FAST_SCAN_GAP", 5.0)       # 复查间隔(秒)
+TAKE_CONFIRM_S = _fenv("TAKE_CONFIRM_S", 0.5)     # 立即成交单的确认等待(秒)
+TAKE_SIZE_FRAC = _fenv("TAKE_SIZE_FRAC", 1.0)     # 盘口好价股数利用比例
+# 精确配置: int() 向下取整让每票平均少配半股, 累积成额外现金拖累。
+PRECISE_QTY = _fenv("PRECISE_QTY", 1.0)          # 0 = 回退 int()
 
 SESSION = requests.Session()
 
@@ -332,7 +310,8 @@ def place_limit(sym, side, qty, px):
 
 
 def quote_of(sym) -> dict:
-    """返回 {bid, ask, mid, ok}"""
+    """返回 {bid, ask, mid, bid_sz, ask_sz, ok}。
+    bid_sz/ask_sz = 盘口可见股数(IEX latestQuote 的 bs/as), 0 表示未知。"""
     try:
         r = SESSION.get(f"{DATA}/stocks/{sym}/snapshot",
                         headers=_hdr(), params={"feed": "iex"}, timeout=15)
@@ -356,6 +335,8 @@ def quote_of(sym) -> dict:
         if bid <= 0 or ask <= 0 or ask < bid:
             return {"ok": False}
         return {"ok": True, "bid": bid, "ask": ask, "mid": (bid + ask) / 2,
+                "bid_sz": max(0, int(q.get("bs") or 0)),
+                "ask_sz": max(0, int(q.get("as") or 0)),
                 "t": str((s.get("latestTrade") or {}).get("t") or "")}
     except Exception as e:
         print(f"[QUOTE-ERR] {sym}: {e}")
@@ -391,7 +372,7 @@ def load_state() -> dict:
         except Exception:
             pass
     return {"targets": {}, "arrival": {}, "arrival_ts": {},
-            "px_arrival": {}, "drift_ts": {}, "desired_qty": {},
+            "wait_since": {}, "desired_qty": {},
             "target_ts": None, "target_src_ts": None, "race": None,
             "pending": {}, "seen_fills": [], "new_seen": {},
             "exec": {"fills": 0, "buy_notional": 0, "buy_slip": 0,
@@ -416,38 +397,46 @@ def read_latest() -> dict:
 
 
 # ---------------- 执行引擎 ----------------
-def price_for(side: str, q: dict, arrival: float, elapsed_min: float,
-              ladder_min: float | None = None) -> float:
-    """被动阶梯: 返回本挂单限价。
+def _plan_order(side: str, q: dict, arrival: float, wait_el: float,
+                remaining: int) -> tuple:
+    """信号价锚点三态决策, 返回 (限价, 模式, 本单股数上限)。
 
-    ladder_min 只用于选择 bid/mid/ask 档位(2026-12-11 方向感知加速可放大它),
-    追价封顶与 DESPERATE 判定始终用真实 elapsed_min —— 加速只让我们更早挂到
-    可成交的价位, 绝不提前放宽 ±1.5% 的疯狂上限去追高/杀低。
+    wait_el = 该标的**从挂单起**已等待的分钟数(wait_since 独立计时),
+              不是信号时刻起的全局时间 —— 部分成交后剩余的单子要重新
+              享有完整等待窗。
+
+    take  当前价不比信号价差 -> 挂可成交价立刻吃单; 盘口好价股数不足时
+          只吃那部分(拆单), 剩余留给快速复查继续等。
+    wait  当前价更差 -> 挂"比信号价有利"的限价单, 等 PATIENT_MIN 分钟;
+          卖出侧限价随 wait_el 缓慢向买一价靠拢(慢慢调整)。
+    yield 等满仍未到位 -> 让步到对手价(贴盘口 +0.05% 让价), 完成对齐。
+
+    让步只发生在等待窗之后、且价格贴着当下真实盘口, 不是追高/杀低。
     """
-    lm = elapsed_min if ladder_min is None else ladder_min
+    bid, ask = q["bid"], q["ask"]
     if side == "buy":
-        if lm < EP1_MIN:
-            px = q["bid"]
-        elif lm < EP2_MIN:
-            px = q["mid"]
-        else:
-            px = q["ask"]
-        cap = arrival * (1 + (DESPERATE_CAP if elapsed_min >= DESPERATE_MIN
-                              else CHASE_CAP))
-        px = min(px, q["ask"] * 1.0005)   # 不显著越过 ask
-        px = min(px, cap)                 # 追价封顶
+        cross = ask * 1.0005              # 立刻能买到的价, 不显著越过 ask
+        if ask <= arrival * (1 + GOOD_EPS):
+            sz = int(q.get("ask_sz") or 0)
+            cap = max(0, int(sz * TAKE_SIZE_FRAC)) if sz > 0 else 0
+            return round(cross, 2), "take", (min(remaining, cap) if cap > 0
+                                             else remaining)
+        if wait_el < PATIENT_MIN:
+            return round(max(min(arrival, bid), 0.01), 2), "wait", remaining
+        return round(cross, 2), "yield", remaining
     else:
-        if lm < EP1_MIN:
-            px = q["ask"]
-        elif lm < EP2_MIN:
-            px = q["mid"]
-        else:
-            px = q["bid"]
-        floor = arrival * (1 - (DESPERATE_CAP if elapsed_min >= DESPERATE_MIN
-                                else CHASE_CAP))
-        px = max(px, q["bid"] * 0.9995)
-        px = max(px, floor)
-    return round(px, 2)
+        cross = bid * 0.9995              # 立刻能卖到的价, 不显著低于 bid
+        if bid >= arrival * (1 - GOOD_EPS):
+            sz = int(q.get("bid_sz") or 0)
+            cap = max(0, int(sz * TAKE_SIZE_FRAC)) if sz > 0 else 0
+            return round(cross, 2), "take", (min(remaining, cap) if cap > 0
+                                             else remaining)
+        if wait_el < PATIENT_MIN:
+            # 慢慢调整限价: 从"比信号价有利"的卖一价线性向买一价靠拢
+            start = max(arrival, ask)
+            frac = min(1.0, max(0.0, wait_el / PATIENT_MIN))
+            return round(start + (bid - start) * frac, 2), "wait", remaining
+        return round(cross, 2), "yield", remaining
 
 
 def cancel_and_confirm(sym: str, wait_s: float = 4.0) -> str:
@@ -520,25 +509,9 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         return
 
     side = "buy" if remaining > 0 else "sell"
-    if side == "buy":
-        # 2026-12-09 降换手: 新进标的先观察 10 分钟。策略偶尔"加进来又
-        # 马上清掉"(BAH 那种买 66 股又卖 67 股), 观察期内不建仓就没有
-        # 往返损耗。真调仓晚 10 分钟进场, 推送仍保持实时。
-        seen = float((st.get("new_seen") or {}).get(sym) or 0)
-        age_min = (now_ny.timestamp() - seen) / 60 if seen > 0 else 1e9
-        if age_min < NEW_ENTRY_CONFIRM_MIN:
-            # 2026-12-11 强趋势豁免: 若信号到达后价格已明显上涨, 等满
-            # 10 分钟只会踏空/追高, 与"盈利多赚"相悖。此时提前建仓;
-            # 横盘或回落仍继续观察(还能买更便宜), 降换手初衷不受影响。
-            arr = float((st.get("arrival") or {}).get(sym) or 0)
-            up = (q["mid"] / arr - 1) if arr > 0 else 0.0
-            if CONFIRM_TREND_SKIP > 0 and up >= CONFIRM_TREND_SKIP:
-                print(f"[CONFIRM] {sym} 强趋势豁免(自信号 {up*100:+.2f}%), "
-                      f"观察 {age_min:.1f} 分钟提前建仓")
-            else:
-                print(f"[CONFIRM] {sym} 新进标的观察 {age_min:.1f}/"
-                      f"{NEW_ENTRY_CONFIRM_MIN:.0f} 分钟, 本轮不买")
-                return
+    # 2026-12-11: 旧的"新标的固定观察 10 分钟"由 wait 态取代 —— 挂有利
+    # 限价单同样是等 10 分钟, 中途被 retarget 撤单也不会产生往返损耗;
+    # 而"现在更便宜就直接买"要求 take 态立刻成交, 不能被观察期挡住。
     qty = abs(remaining)
     if side == "sell":
         qty = min(qty, max(cur, 0))    # 不做空
@@ -552,18 +525,12 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
                             f"成交额的10% (${adv:,.0f}), 跳过")
         return
 
-    # ---- 到达价。两个基准严格分离(2026-12-11):
-    #   st["arrival"]     滑点统计基准(collect_fills 用), 保持旧行为一字不改;
-    #   st["px_arrival"]  定价基准(price_for 的 cap/floor), 可随价格漂移解封。
-    # 旧逻辑只在信号满 60min 才刷新定价基准, 趋势行情里价格走 2~3% 后
-    # cap 仍钉在旧价 -> 买单挂在早已不存在的低价、卖单挂在高于现价的
-    # 价位, 永远不成交 -> 实际持仓长期低配(上涨日系统性少赚)。
+    # ---- 到达价: 统计基准 arrival 保持旧行为一字不改(collect_fills 用),
+    #     且它就是新算法的唯一定价锚点, 不再另设可漂移的基准。
     ats = st.setdefault("arrival_ts", {})
-    dts = st.setdefault("drift_ts", {})       # 漂移刷新独立计时
-    pxa = st.setdefault("px_arrival", {})     # 定价基准, 不污染统计
     now_ts = now_ny.timestamp()
     el = elapsed_min(now_ny, st)
-    arrival = st["arrival"].get(sym)          # 统计基准: 沿用旧逻辑
+    arrival = st["arrival"].get(sym)
     if not arrival or arrival <= 0:
         arrival = q["mid"]
         st["arrival"][sym] = arrival
@@ -576,36 +543,22 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         st["arrival"][sym] = arrival
         ats[sym] = now_ts
 
-    # 定价基准: 首次取当前中间价; 之后价格漂移超阈值即解封(带最小间隔)。
-    base = pxa.get(sym)
-    if not base or base <= 0:
-        base = q["mid"]
-        pxa[sym] = base
-    drift = q["mid"] / base - 1
-    drifted = (ARRIVAL_DRIFT > 0 and abs(drift) > ARRIVAL_DRIFT
-               and now_ts - float(dts.get(sym) or 0)
-               > ARRIVAL_REFRESH_GAP * 60)
-    if drifted:
-        # 只打相对漂移, 不打印绝对价格(公开仓库日志匿名可读)
-        print(f"[UNLOCK] {sym} 定价基准漂移 {drift*100:+.2f}%, 已解封")
-        base = q["mid"]
-        pxa[sym] = base
-        dts[sym] = now_ts
-        drift = 0.0                            # 已解封, 本轮不再叠加加速
-
-    # ---- 方向感知阶梯(2026-12-11): 价格朝"我们吃亏"的方向走时加速到位。
-    #  buy  + drift>0: 标的在涨, 越晚建仓越贵且踏空 -> 早挂到 ask 成交
-    #  sell + drift<0: 标的在跌, 越晚清仓亏越多   -> 早挂到 bid 成交
-    # 反向(有利)或横盘: 放慢阶梯、更耐心挂被动单, 放大已为正的滑点。
-    ladder_min = el
-    if abs(drift) > CHASE_ACCEL_DRIFT:
-        adverse = (side == "buy" and drift > 0) or (side == "sell" and drift < 0)
-        if adverse and CHASE_ACCEL > 1.0:
-            ladder_min = el * CHASE_ACCEL          # 吃亏方向: 加快到位
-        elif not adverse and CHASE_DECEL < 1.0:
-            ladder_min = el * CHASE_DECEL          # 有利方向: 更耐心赚点差
-    px = price_for(side, q, base, el, ladder_min)
+    # ---- 三态决策(2026-12-11 用户指定): 有利即成交 / 挂有利价等 10 分钟 /
+    #      超时让步。每标的从挂单起独立计时, 部分成交后剩余重新享有完整窗口。
+    ws = st.setdefault("wait_since", {})
+    since = float(ws.get(sym) or 0)
+    wait_el = (now_ts - since) / 60 if since > 0 else 0.0
+    px, mode, qty_cap = _plan_order(side, q, arrival, wait_el, qty)
+    if mode == "wait":
+        ws.setdefault(sym, now_ts)
+    else:
+        ws.pop(sym, None)
     if px <= 0:
+        return
+    if mode == "take" and qty_cap < qty:
+        print(f"[SPLIT] {sym} 好价股数不足, 先吃部分, 剩余继续等")
+    qty = min(qty, qty_cap)
+    if qty <= 0:
         return
 
     # ---- 购买力预检(避免 403 刷屏与无效重试) ----
@@ -648,13 +601,13 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         print(f"[EXEC] {sym} 撤单期间方向反转({remaining:+d}->{remaining_now:+d}), "
               f"本轮跳过")
         return
-    qty = min(abs(remaining_now),
+    qty = min(abs(remaining_now), qty_cap,
               max(cur_now, 0) if side == "sell" else abs(remaining_now))
     if qty <= 0:
         return
     o = place_limit(sym, side, qty, px)
     print(f"[EXEC] {sym} 目标{desired} 现持{cur_now} 余{remaining_now:+d}"
-          f" {side} {qty} @ {px} (arrival={arrival:.2f})")
+          f" {side} {qty} @ {px} ({mode}, arrival={arrival:.2f})")
 
     # ---- 本地登记 + 挂单后成交确认(防重复挂单的最后防线) ----
     if not o:
@@ -662,8 +615,8 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     oid = o.get("id")
     st["pending"][sym] = {"id": oid, "side": side, "qty": qty,
                           "px": px, "ts": f"{now_ny:%F %H:%M:%S}"}
-    # 挂单后 2.5 秒确认状态: 若已成交, 下一轮对账会看到新持仓, 不会重复挂
-    time.sleep(2.5)
+    # take 单贴盘口会秒成, 确认等待可以短; wait 单保留 2.5s 的军规窗口
+    time.sleep(TAKE_CONFIRM_S if mode == "take" else 2.5)
     stt = order_status(oid)
     if stt and stt.get("status") == "filled":
         fq = float(stt.get("filled_qty") or 0)
@@ -755,6 +708,27 @@ def execute(st: dict, now_ny, equity: float):
                   f"{p.get('qty')}@{p.get('px')}), 本轮跳过")
             continue
         _order_one(st, sym, work[sym], held, oo, now_ny, equity)
+
+
+def fast_scan(st: dict, now_ny, equity: float) -> int:
+    """轮内快速复查: 发挥 API 下单快的优势, 秒级扫价。
+
+    会话主循环每 85~95s 才跑一轮, 好价可能一闪而过。这里在同一轮里
+    短间隔复查若干次: 重新对账(部分成交会立刻反映到持仓)、重新取盘口、
+    扫到"比信号价有利"的价就马上成交; 只吃到部分好价的剩余也在这里
+    继续挂上。零手续费, 拆成多份不增加成本。
+    """
+    rounds = int(FAST_SCAN_ROUNDS)
+    if rounds <= 0 or FAST_SCAN_GAP <= 0 or not regular_hours(now_ny):
+        return 0
+    done = 0
+    for _ in range(rounds):
+        time.sleep(max(0.0, FAST_SCAN_GAP))
+        execute(st, datetime.now(NY_TZ), equity)
+        done += 1
+        if not st.get("pending"):        # 全部到位且无残余挂单, 提前收工
+            break
+    return done
 
 
 def _warn_once(st: dict, sym: str, msg: str):
@@ -1288,10 +1262,9 @@ def main():
         st["target_ts"] = f"{now_ny.isoformat()}"
         st["target_src_ts"] = latest.get("ts")
         st["desired_qty"] = {}
-        st["arrival"] = {}          # 滑点统计基准
+        st["arrival"] = {}          # 滑点统计基准, 也是唯一定价锚点
         st["arrival_ts"] = {}
-        st["px_arrival"] = {}       # 定价基准(可漂移解封), 与统计分离
-        st["drift_ts"] = {}
+        st["wait_since"] = {}       # 新目标: 各标的等待窗重新计时
         st["new_seen"] = {}
         # 新目标到来: 撤销全部在途挂单(旧目标作废), 按新目标重新对账
         for sym, p in list(st["pending"].items()):
@@ -1302,10 +1275,8 @@ def main():
         for sym, w in sorted(weights.items()):
             q = quote_of(sym)
             px = q.get("mid") if q.get("ok") else 0
-            st["arrival"][sym] = px      # 滑点统计基准(旧行为)
-            st["px_arrival"][sym] = px   # 定价基准, 自信号价起算漂移
-            # 新标的从本次 retarget 起计时; 老标的沿用原起点, 避免每次
-            # 小调仓都把观察期重置成 10 分钟(那就永远买不进了)。
+            st["arrival"][sym] = px      # 滑点统计基准(旧行为), 也是定价锚点
+            # new_seen 仍记录新标的进组时刻, 供对账/诊断使用。
             if sym in old_targets and sym in old_seen:
                 st["new_seen"][sym] = old_seen[sym]
             else:
@@ -1323,9 +1294,12 @@ def main():
                     + f"\n目标权益 ${equity:,.0f}")
         print(f"[TARGET] {st['desired_qty']}")
 
-    # 2) 执行 (仅盘中且非手动)
+    # 2) 执行 (仅盘中且非手动) + 轮内快速复查(秒级扫好价)
     if st["targets"] and open_now and not MANUAL:
         execute(st, now_ny, equity)
+        n = fast_scan(st, now_ny, equity)
+        if n:
+            print(f"[FAST-SCAN] 轮内额外复查 {n} 轮")
 
     # 3) 对战账本: 起点固定 2026-10-21 (race3.py), **不再按新信号重新播种**。
     #    2026-12-08 用户明确: 收益率仍从 10-21 起算, 不因换数据源/了结重跑。
