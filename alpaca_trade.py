@@ -1272,7 +1272,9 @@ def main():
             refresh_strategy("c")
             st["last_report"] = today
             write_report_flag(today)
-            push(f"对战日报 {now_ny:%m-%d}",
+            # 2026-12-11: 标题只写美东日期会被北京用户误读成"晚了一天",
+            # 双时区并列, 与调仓推送口径一致。
+            push(f"对战日报 美东{now_ny:%m-%d} / 北京{now_bj:%m-%d}",
                  "\n".join(report_lines(st, latest, equity)))
 
     save_state(st)

@@ -41,6 +41,7 @@ import follow_action as fa          # 复用登录/请求头/推送，避免重�
 import race3
 
 NY = ZoneInfo("America/New_York")
+BJ = ZoneInfo("Asia/Shanghai")
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 LATEST_FILE = os.path.join(DATA_DIR, "latest.json")
 CASH_SYMS = race3.CASH_SYMS
@@ -428,7 +429,12 @@ def process(token: str, sid: str, observe: bool, no_push: bool):
                 # 也不带"当前 N 只"这类附带信息 —— 用户只要"多少调到多少"。
                 txt = "\n".join(pending[:25])
                 print("[PUSH] " + txt.replace("\n", " | "))
-                fa.push(f"策略 {sid} 调仓 {datetime.now(NY):%m-%d %H:%M}", txt)
+                # 2026-12-11 用户反馈"提示时间比跟单晚很多": 根因是标题只写
+                # 美东时间不标时区, 手机端(北京)与 Alpaca App(美东)对不上。
+                # 双时区并列, 一眼看清是同一时刻。
+                _ny = datetime.now(NY)
+                _bj = _ny.astimezone(BJ)
+                fa.push(f"策略 {sid} 调仓 美东{_ny:%m-%d %H:%M} / 北京{_bj:%m-%d %H:%M}", txt)
                 st["last_push"] = now
                 st["pushed_w"] = trade_weights      # 只有真推出去才更新基准
             else:
