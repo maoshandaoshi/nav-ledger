@@ -74,6 +74,10 @@ ALERT_COOLDOWN = float(os.environ.get("ALERT_COOLDOWN", str(24 * 3600)))
 REBAL_THRESH = float(os.environ.get("REBAL_THRESH", "1.5"))
 MIN_TRADE_WEIGHT_PCT = float(os.environ.get("MIN_TRADE_WEIGHT_PCT", "0.5"))
 
+# 2026-12-18 用户指定: Alpaca 镜像 + 调仓推送统一跟 10695(别名 b)。
+# a(10756) 只在日报前补一次快照, 不再实时轮询/推送。
+FOLLOW_SID = "b"
+
 
 def load_state(alias: str) -> dict:
     d = logutil.read_state("strategy", alias)
@@ -202,7 +206,7 @@ def _health_fail(sid: str, err: Exception, no_push: bool = False):
     d["last_err"] = f"{type(err).__name__}: {err}"[:200]
     # b/c 只在日报轮取一次(不参与轮询), 等 6 次就是 6 天没数据 ——
     # 它们失败一次就该报, 不能沿用主源的 6 轮阈值。
-    need = 1 if sid in ("b", "c") else FAIL_ALERT_STREAK
+    need = FAIL_ALERT_STREAK if sid == FOLLOW_SID else 1
     if d["fail"] >= need:
         _alert("fail", d, f"策略接口连续失败 {sid}",
                f"快照源已连续 {d['fail']} 轮取数失败\n"
@@ -378,7 +382,7 @@ def process(token: str, sid: str, observe: bool, no_push: bool):
         print(f"[RACE3] 账本更新失败 {type(e).__name__}: {e}")
 
     # ---- 镜像目标（只有主源 a 且非 observe）----
-    if sid == "a" and not observe:
+    if sid == FOLLOW_SID and not observe:
         # rebalance 只在**权重真变了**时置真: 每轮都置真会让 alpaca_trade
         # 每 85~95s 撤单重挂一次, 阶梯限价彻底失效(撤单还会引入成交风险)。
         first_run = not (prev.get("weights") or {})
@@ -405,21 +409,25 @@ def process(token: str, sid: str, observe: bool, no_push: bool):
     # 的是"日报变成了调仓信息"(2026-12-07 20:01 NY 事故)。这里抑制首轮推送:
     # rebalance=True 仍保留(alpaca_trade 靠它重设目标), 只是不推消息。
     cold_start = not (prev.get("weights") or {})
+    # 2026-12-18 切换跟单源到 b 时, b 此前从未推送过(last_push 为空),
+    # 遗留的 pushed_w 是很久以前的旧组合; 直接 diff 会把整张组合当成一次
+    # 调仓推给用户。首次为某源建立推送基线: 当前权重视为"已推", 不推消息。
+    need_baseline = cold_start or (prev.get("last_push") is None)
     # 上次**真正推送出去**时的权重快照。合并窗口不能吞掉变化:
     # 旧写法在 10 分钟窗口内只打印"本条合并"就丢掉 changes, 但 st["weights"]
     # 已经前进, 下一轮 diff 拿新权重当基准 —— 那条变化永久丢失(2026-12-10
     # GLD 15% 建仓没推送、Alpaca 却照常买入, 就是这条路径)。
     # 现在窗口内只累计, 到点用 diff(pushed_w, 当前) 把所有积压一次补推。
     pushed_w = prev.get("pushed_w") or prev.get("weights") or {}
-    # 冷启动(首轮读到第一份快照)不是"调仓", 直接把它当作"已推送的基准",
-    # 否则下一轮 diff 会拿空基准算出整个组合, 把建仓全量推给用户。
-    if cold_start:
+    if need_baseline:
         pushed_w = trade_weights
     st = {"weights": trade_weights, "ts": pos["ts"],
           "fp": pos.get("fp") or prev.get("fp"),
           "last_push": prev.get("last_push"),
           "pushed_w": pushed_w}
-    if not cold_start and not observe and not no_push:
+    if need_baseline:
+        st["last_push"] = 0.0      # 基线已建立: 下一轮真变化不会卡在 10 分钟窗
+    if not need_baseline and not observe and not no_push:
         pending = _diff(pushed_w, trade_weights)   # 相对"上次推送"的全部未推变化
         if pending:
             now = time.time()
@@ -434,9 +442,9 @@ def process(token: str, sid: str, observe: bool, no_push: bool):
                 # 双时区并列, 一眼看清是同一时刻。
                 _ny = datetime.now(NY)
                 _bj = _ny.astimezone(BJ)
-                fa.push(f"策略 {sid} 调仓 美东{_ny:%m-%d %H:%M} / 北京{_bj:%m-%d %H:%M}", txt)
+                fa.push(f"策略 {logutil.sid(sid)} 调仓 美东{_ny:%m-%d %H:%M} / 北京{_bj:%m-%d %H:%M}", txt)
                 st["last_push"] = now
-                st["pushed_w"] = trade_weights      # 只有真推出去才更新基准
+                st["pushed_w"] = trade_weights      # 只有真推出去才更新基线
             else:
                 print(f"[PUSH] 10 分钟内已推过，{len(pending)} 项积压到下次推送")
     save_state(sid, st)

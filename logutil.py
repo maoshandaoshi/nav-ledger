@@ -146,7 +146,7 @@ _KEEP = {
     "PCT", "USD", "USDT", "HKD", "CNH", "CASH", "ETF", "ADV", "API", "URL",
     "JSON", "ID", "OK", "NA", "NONE", "TRUE", "FALSE", "ALL", "AND", "NOT",
     "SEC", "ADJ", "MAX", "MIN", "N", "PT",
-    "SPLIT", "FAST", "SCAN", "TAKE", "WAIT", "YIELD",
+    "SPLIT", "FAST", "SCAN", "TAKE", "WAIT", "YIELD", "LADDER",
     # 2026-12-12 执行修复新增标签(不打码, 否则日志里变成 sXXXX 看不懂原因)
     "CAP", "RECALC", "REASON", "NOTICE",
 }

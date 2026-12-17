@@ -81,7 +81,7 @@ jobs:
         run: |
           rm -rf /tmp/qdata && (cp -r data /tmp/qdata 2>/dev/null || mkdir -p /tmp/qdata)
           rm -f /tmp/qdata/*.enc
-          python strategy_action.py --sid a --also b --observe --no-push --stagger 5,12
+          python strategy_action.py --sid b --also a,c --observe --no-push --stagger 5,12
           python alpaca_trade.py
 
   # session: 长会话，内部按间隔轮询 + 执行。gate 崩溃时 fail-open 启动。

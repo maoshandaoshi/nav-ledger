@@ -6,16 +6,16 @@ Alpaca 镜像跟单执行器 (paper)
   monitor 每轮写 data/latest.json (目标权重 + 同步总值 + 是否发生调仓)
   本脚本读取后, 在 Alpaca 模拟账户上镜像执行, 并记录"对战收益率"。
 
-执行策略 (被动阶梯限价, 全部客观规则无预测):
-  调仓信号到达后:
-    0- 5 分钟  买入挂 bid   / 卖出挂 ask    (被动排队, 争取最优价)
-    5-10 分钟  买入挂 mid   / 卖出挂 mid    (中间价)
-    10-15 分钟 买入挂 ask   / 卖出挂 bid    (主动成交)
-    15 分钟后   跟随最新盘口追价, 封顶 = 到达价 +0.6% (买) / -0.6% (卖)
-    45 分钟后   封顶放宽到 ±1.5% (保证跟单完成, 优先不脱队)
-  在途挂单**每轮重新定价**: 价格移动超过 0.1% 就撤旧单挂新单(阶梯推进),
-  只有"撤单结果不明"才暂停 —— 旧版一律跳过在途单, 挂单永远停在初始价
-  (2026-10-16 NEM 买单 115.21 挂了一下午没重定价, 收盘零成交)。
+执行策略 (2026-12-18 用户指定: 固定时间阶梯, 不再猜策略调仓时刻/价格):
+  策略快照只有持仓权重, 拿不到它真正的调仓时间和成交价, 所以按"我们"
+  发现目标后的等待时长分三档:
+    0-10 分钟   买入挂 bid2 / 卖出挂 ask2   (更优价, 等对手来成交)
+    10-20 分钟  买入挂 bid1 / 卖出挂 ask1   (贴盘口, 提高成交概率)
+    20 分钟后   市价单成交                  (确保跟上; 延长时段不能市价单,
+                                             则留在 bid1/ask1 限价)
+  买2/卖2: 免费 IEX 盘口只有最优一档(无 L2 深度), 在 bid1/ask1 外推 1 tick。
+  在途挂单每轮重新定价: 换档强制撤旧挂新; 同档价格移动超过 0.1% 也重挂,
+  撤单结果不明才暂停。
 
 流动性护栏 (避免在成交差的票上付出过大冲击成本):
   - 盘口价差 > 3% 的票本轮跳过
@@ -105,20 +105,16 @@ STALE_REFRESH_MIN = 60.0    # 信号超过 60 分钟视为陈旧: arrival 刷新
                             # 中间价, 否则锚点钉在几天前的价格上(周末/会话
                             # 中断后判断失真)。每 60 分钟最多刷新一次。
 
-# ---- 2026-12-11 跟单执行算法(用户指定) --------------------------------
-# 唯一锚点 = 信号到达价 arrival(统计基准, 一字不改)。三态决策:
-#   take  当前价不比信号价差 -> 立刻挂可成交价吃单
-#   wait  当前价更差         -> 挂"比信号价有利"的限价单, 等 PATIENT_MIN 分钟
-#   yield 等满仍没成交       -> 让步到对手价(贴当下盘口, 不是追高杀低)
-# 零手续费 + API 下单快: 允许拆单, 盘口好价股数不足时只吃那部分,
-# 剩余继续挂; 单轮内做多次快速复查, 扫到好价马上成交。
+# ---- 2026-12-18 跟单执行阶梯(用户指定) --------------------------------
+# 策略快照拿不到实际调仓时刻与成交价, 不再用 arrival 做定价锚点
+# (arrival 只保留作滑点统计基准, 口径一字不改):
+#   0-10 分钟  -> 买 bid2 / 卖 ask2
+#   10-20 分钟 -> 买 bid1 / 卖 ask1
+#   20 分钟后  -> 市价单 (延长时段无市价单, 退回 bid1/ask1 限价)
+# 买2/卖2 无 L2 深度可读, 按最优买卖价外推 1 tick。
 # 不碰净值/账本/日报口径, 不改目标权重与风险特征, 不动交易军规。
-PATIENT_MIN = _fenv("PATIENT_MIN", 10.0)          # 挂有利限价的等待窗口(分钟)
-GOOD_EPS = _fenv("GOOD_EPS", 0.0005)              # "更有利"判定的最小幅度
-FAST_SCAN_ROUNDS = _fenv("FAST_SCAN_ROUNDS", 4)   # 单轮内快速复查次数, 0=关闭
-FAST_SCAN_GAP = _fenv("FAST_SCAN_GAP", 5.0)       # 复查间隔(秒)
-TAKE_CONFIRM_S = _fenv("TAKE_CONFIRM_S", 0.5)     # 立即成交单的确认等待(秒)
-TAKE_SIZE_FRAC = _fenv("TAKE_SIZE_FRAC", 1.0)     # 盘口好价股数利用比例
+LADDER_STEP_MIN = _fenv("LADDER_STEP_MIN", 10.0)  # 每档等待窗口(分钟)
+LADDER_TICK = _fenv("LADDER_TICK", 0.01)          # 买2/卖2 外推步长
 # 精确配置: int() 向下取整让每票平均少配半股, 累积成额外现金拖累。
 PRECISE_QTY = _fenv("PRECISE_QTY", 1.0)          # 0 = 回退 int()
 
@@ -309,6 +305,22 @@ def place_limit(sym, side, qty, px):
     return None
 
 
+def place_market(sym, side, qty):
+    """市价单(仅常规时段可用; 延长时段由调用方退回限价单)。"""
+    r = SESSION.post(f"{BASE}/orders", headers=_hdr(), timeout=15, json={
+        "symbol": sym, "qty": str(int(qty)), "side": side,
+        "type": "market", "time_in_force": "day",
+        "client_order_id": f"m{sym[:10]}{int(time.time()*1000)}",
+    })
+    if r.status_code in (200, 201):
+        o = r.json()
+        print(f"[ORDER] {side} {qty} {sym} @ market id={o.get('id','')[:8]}")
+        return o
+    print(f"[ORDER-REJECT] {side} {qty} {sym} @ market: "
+          f"{r.status_code} {r.text[:120]}")
+    return None
+
+
 def _parse_snapshot(s: dict) -> dict:
     """把单票 snapshot JSON 解析成统一盘口字典。"""
     q = s.get("latestQuote") or {}
@@ -443,46 +455,25 @@ def read_latest() -> dict:
 
 
 # ---------------- 执行引擎 ----------------
-def _plan_order(side: str, q: dict, arrival: float, wait_el: float,
-                remaining: int) -> tuple:
-    """信号价锚点三态决策, 返回 (限价, 模式, 本单股数上限)。
+def _plan_order(side: str, q: dict, wait_el: float) -> tuple:
+    """跟单阶梯, 返回 (模式, 限价或 None)。
 
-    wait_el = 该标的**从挂单起**已等待的分钟数(wait_since 独立计时),
-              不是信号时刻起的全局时间 —— 部分成交后剩余的单子要重新
-              享有完整等待窗。
-
-    take  当前价不比信号价差 -> 挂可成交价立刻吃单; 盘口好价股数不足时
-          只吃那部分(拆单), 剩余留给快速复查继续等。
-    wait  当前价更差 -> 挂"比信号价有利"的限价单, 等 PATIENT_MIN 分钟;
-          卖出侧限价随 wait_el 缓慢向买一价靠拢(慢慢调整)。
-    yield 等满仍未到位 -> 让步到对手价(贴盘口 +0.05% 让价), 完成对齐。
-
-    让步只发生在等待窗之后、且价格贴着当下真实盘口, 不是追高/杀低。
+    wait_el = 该标的从**开始挂单**起已等待的分钟数(wait_since 独立计时),
+              不是信号时刻起的全局时间。
+    0-10 分钟   buy 挂 bid2 / sell 挂 ask2  (1 tick 外推, 更优价等成交)
+    10-20 分钟  buy 挂 bid1 / sell 挂 ask1  (贴盘口)
+    >=20 分钟   market                      (市价单, 保证跟上)
     """
     bid, ask = q["bid"], q["ask"]
-    if side == "buy":
-        cross = ask * 1.0005              # 立刻能买到的价, 不显著越过 ask
-        if ask <= arrival * (1 + GOOD_EPS):
-            sz = int(q.get("ask_sz") or 0)
-            cap = max(0, int(sz * TAKE_SIZE_FRAC)) if sz > 0 else 0
-            return round(cross, 2), "take", (min(remaining, cap) if cap > 0
-                                             else remaining)
-        if wait_el < PATIENT_MIN:
-            return round(max(min(arrival, bid), 0.01), 2), "wait", remaining
-        return round(cross, 2), "yield", remaining
-    else:
-        cross = bid * 0.9995              # 立刻能卖到的价, 不显著低于 bid
-        if bid >= arrival * (1 - GOOD_EPS):
-            sz = int(q.get("bid_sz") or 0)
-            cap = max(0, int(sz * TAKE_SIZE_FRAC)) if sz > 0 else 0
-            return round(cross, 2), "take", (min(remaining, cap) if cap > 0
-                                             else remaining)
-        if wait_el < PATIENT_MIN:
-            # 慢慢调整限价: 从"比信号价有利"的卖一价线性向买一价靠拢
-            start = max(arrival, ask)
-            frac = min(1.0, max(0.0, wait_el / PATIENT_MIN))
-            return round(start + (bid - start) * frac, 2), "wait", remaining
-        return round(cross, 2), "yield", remaining
+    if wait_el < LADDER_STEP_MIN:
+        if side == "buy":
+            return "bid2", round(max(bid - LADDER_TICK, 0.01), 2)
+        return "ask2", round(ask + LADDER_TICK, 2)
+    if wait_el < LADDER_STEP_MIN * 2:
+        if side == "buy":
+            return "bid1", round(bid, 2)
+        return "ask1", round(ask, 2)
+    return "market", None
 
 
 def cancel_and_confirm(sym: str, wait_s: float = 4.0) -> str:
@@ -517,8 +508,8 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
                now_ny, equity: float, quotes: dict | None = None):
     """把 sym 对齐到 desired 股。含撤单确认 + 挂单前复查, 保证不会重复下单。
 
-    quotes = execute() 在一轮开头批量取到的同一点盘口; 缺该票时回落到
-    单票 quote_of(兼容旧行为/测试), 不改变任何定价与军规。
+    2026-12-18 用户指定阶梯: 0-10 分钟买2/卖2 -> 10-20 分钟买1/卖1 ->
+    20 分钟后市价单(延长时段退回买1/卖1)。计时从该标的开始挂单起独立计算。
     """
     # 撤单结果不明的在途单: 宁可这轮不动, 也不冒叠单的风险
     if (st.get("pending") or {}).get(sym, {}).get("stuck"):
@@ -528,6 +519,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     cur = held.get(sym, 0)
     remaining = desired - cur
     if remaining == 0:
+        st.get("wait_since", {}).pop(sym, None)
         if sym in oo:
             res = cancel_and_confirm(sym)
             print(f"[CANCEL] {sym} 已到位({cur}), 撤残余挂单 -> {res}")
@@ -565,9 +557,6 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         return
 
     side = "buy" if remaining > 0 else "sell"
-    # 2026-12-11: 旧的"新标的固定观察 10 分钟"由 wait 态取代 —— 挂有利
-    # 限价单同样是等 10 分钟, 中途被 retarget 撤单也不会产生往返损耗;
-    # 而"现在更便宜就直接买"要求 take 态立刻成交, 不能被观察期挡住。
     qty = abs(remaining)
     if side == "sell":
         qty = min(qty, max(cur, 0))    # 不做空
@@ -583,7 +572,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         return
 
     # ---- 到达价: 统计基准 arrival 保持旧行为一字不改(collect_fills 用),
-    #     且它就是新算法的唯一定价锚点, 不再另设可漂移的基准。
+    #     2026-12-18 起不再作为定价锚点, 定价只看盘口档位与等待时长。
     ats = st.setdefault("arrival_ts", {})
     now_ts = now_ny.timestamp()
     el = elapsed_min(now_ny, st)
@@ -600,36 +589,30 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         st["arrival"][sym] = arrival
         ats[sym] = now_ts
 
-    # ---- 三态决策(2026-12-11 用户指定): 有利即成交 / 挂有利价等 10 分钟 /
-    #      超时让步。每标的从挂单起独立计时, 部分成交后剩余重新享有完整窗口。
+    # ---- 三档时间阶梯: 买2/卖2 等 10 分钟 -> 买1/卖1 等 10 分钟 -> 市价单 ----
     ws = st.setdefault("wait_since", {})
     since = float(ws.get(sym) or 0)
-    wait_el = (now_ts - since) / 60 if since > 0 else 0.0
-    px, mode, qty_cap = _plan_order(side, q, arrival, wait_el, qty)
-    if mode == "wait":
-        ws.setdefault(sym, now_ts)
-    else:
-        ws.pop(sym, None)
-    if px <= 0:
+    if since <= 0:
+        since = now_ts
+        ws[sym] = now_ts
+    wait_el = (now_ts - since) / 60
+    mode, px = _plan_order(side, q, wait_el)
+    if mode == "market" and not regular_hours(now_ny):
+        # 延长时段 Alpaca 不收市价单, 留在最接近成交的一档限价
+        mode = "bid1" if side == "buy" else "ask1"
+        px = round(q["bid"] if side == "buy" else q["ask"], 2)
+        print(f"[LADDER] {sym} 延长时段不支持市价单, 保持在 {mode}")
+    is_market = (mode == "market")
+    px_est = px if (px and px > 0) else (q["ask"] if side == "buy" else q["bid"])
+    if px_est <= 0:
         return
-    if mode == "take" and qty_cap < qty:
-        print(f"[SPLIT] {sym} 好价股数不足, 先吃部分, 剩余继续等")
-    qty = min(qty, qty_cap)
-    if qty <= 0:
-        return
-    # 本单股数硬上限: 拆单上限 + 现金上限都要一路带到"挂单前复查",
-    # 否则复查里用 abs(remaining_now) 重新算 qty 会把缩放后的数量放大回去。
-    hard_cap = qty_cap
 
     # ---- 购买力: 现金不足时按可用资金先建部分, 不再整单跳过 ----
-    # 2026-12-12 修复③: 旧版整单 return, 调仓时买单先撞上现金不足被静默跳过
-    # (_warn_once 每票每天只打一次日志、不推送), 且卖出单还没成交, 于是该票
-    # 长期跟不上。零手续费下部分建仓不增加成本, 剩余由下一轮 / 快扫复查补。
-    # "不超可用现金"仍是硬约束, 只是改成缩量而不是作废整笔。
+    hard_cap = qty                    # 缩量后的上限要一路带到"挂单前复查"
     if side == "buy":
         cash = st.get("_cash")
-        if cash is not None and qty * px > cash * 0.98:
-            afford = int(cash * 0.98 / px) if px > 0 else 0
+        if cash is not None and qty * px_est > cash * 0.98:
+            afford = int(cash * 0.98 / px_est) if px_est > 0 else 0
             if afford <= 0:
                 _note_skip(st, sym, "cash")
                 print(f"[SKIP] {sym}: 可用资金不足, 本轮不建仓(下轮重试)")
@@ -637,15 +620,18 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
             print(f"[CASH-CAP] {sym} 现金不足, 先建 {afford}/{qty} 股, "
                   f"剩余下轮补")
             qty = min(qty, afford)
-            hard_cap = min(hard_cap, afford)
+            hard_cap = qty
 
     exist = oo.get(sym)
-    if exist and exist.get("side") == side:
-        old_px = float(exist.get("limit_price") or 0)
-        if old_px > 0 and abs(old_px - px) / old_px < REPLACE_EPS:
-            print(f"[KEEP] {sym} 挂单 {old_px} 仍有效")
-            return
+    prev_p = (st.get("pending") or {}).get(sym) or {}
     if exist:
+        same_kind = ((not is_market) and exist.get("side") == side
+                     and str(exist.get("type") or "limit") == "limit")
+        old_px = float(exist.get("limit_price") or 0)
+        if (same_kind and prev_p.get("mode") == mode and old_px > 0
+                and abs(old_px - px) / old_px < REPLACE_EPS):
+            print(f"[KEEP] {sym} 挂单 {old_px} 仍有效 ({mode})")
+            return
         res = cancel_and_confirm(sym)
         if res != "cancelled":
             # 旧单成交中/撤不掉: 绝不叠加新单, 交给下一轮重新对账
@@ -678,24 +664,30 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
               max(cur_now, 0) if side == "sell" else abs(remaining_now))
     if qty <= 0:
         return
-    o = place_limit(sym, side, qty, px)
+    if is_market:
+        o = place_market(sym, side, qty)
+    else:
+        o = place_limit(sym, side, qty, px)
     print(f"[EXEC] {sym} 目标{desired} 现持{cur_now} 余{remaining_now:+d}"
-          f" {side} {qty} @ {px} ({mode}, arrival={arrival:.2f})")
+          f" {side} {qty} {'@ market' if is_market else f'@ {px}'}"
+          f" ({mode}, waited={wait_el:.1f}min, arrival={arrival:.2f})")
 
     # ---- 本地登记 + 挂单后成交确认(防重复挂单的最后防线) ----
     if not o:
         return
     oid = o.get("id")
     st["pending"][sym] = {"id": oid, "side": side, "qty": qty,
-                          "px": px, "ts": f"{now_ny:%F %H:%M:%S}"}
-    # take 单贴盘口会秒成, 确认等待可以短; wait 单保留 2.5s 的军规窗口
-    time.sleep(TAKE_CONFIRM_S if mode == "take" else 2.5)
+                          "px": px if not is_market else 0.0,
+                          "mode": mode, "ts": f"{now_ny:%F %H:%M:%S}"}
+    time.sleep(1.0 if is_market else 2.5)
     stt = order_status(oid)
     if stt and stt.get("status") == "filled":
         fq = float(stt.get("filled_qty") or 0)
         print(f"[ORDER-FILLED] {sym} {side} {fq:g} @ {stt.get('filled_avg_price')} "
               f"(挂单后立即成交)")
         st["pending"].pop(sym, None)
+        if fq >= qty:
+            ws.pop(sym, None)
 
 
 def elapsed_min(now_ny, st: dict) -> float:
@@ -822,27 +814,6 @@ def execute(st: dict, now_ny, equity: float):
     if sk:
         print(f"[EXEC-SKIP] 本轮未提交订单 {len(sk)} 票: " + ", ".join(
             f"{s}={r}" for s, r in sorted(sk.items())))
-
-
-def fast_scan(st: dict, now_ny, equity: float) -> int:
-    """轮内快速复查: 发挥 API 下单快的优势, 秒级扫价。
-
-    会话主循环每 85~95s 才跑一轮, 好价可能一闪而过。这里在同一轮里
-    短间隔复查若干次: 重新对账(部分成交会立刻反映到持仓)、重新取盘口、
-    扫到"比信号价有利"的价就马上成交; 只吃到部分好价的剩余也在这里
-    继续挂上。零手续费, 拆成多份不增加成本。
-    """
-    rounds = int(FAST_SCAN_ROUNDS)
-    if rounds <= 0 or FAST_SCAN_GAP <= 0 or not regular_hours(now_ny):
-        return 0
-    done = 0
-    for _ in range(rounds):
-        time.sleep(max(0.0, FAST_SCAN_GAP))
-        execute(st, datetime.now(NY_TZ), equity)
-        done += 1
-        if not st.get("pending"):        # 全部到位且无残余挂单, 提前收工
-            break
-    return done
 
 
 def _warn_once(st: dict, sym: str, msg: str):
@@ -1144,8 +1115,8 @@ def _race_rows(equity: float):
 def refresh_strategy(alias: str = "b", max_age_min: float = 30.0) -> bool:
     """日报前补一次组合快照。
 
-    b/c 不参与轮询(只在日报时查一次), 所以由这里在真正发日报前补取一次
-    (只观察、不推送); 快照足够新就跳过, 失败也只打日志 —— 绝不影响日报。
+    非轮询源(a/c, 2026-12-18 起 b 是轮询主源但刚取过会跳过)由这里在真正
+    发日报前补取一次(只观察、不推送); 快照足够新就跳过, 失败只打日志。
     """
     try:
         mt = logutil.state_mtime("strategy", alias)
@@ -1399,7 +1370,7 @@ def main():
         for sym, w in sorted(weights.items()):
             q = quote_of(sym)
             px = q.get("mid") if q.get("ok") else 0
-            st["arrival"][sym] = px      # 滑点统计基准(旧行为), 也是定价锚点
+            st["arrival"][sym] = px      # 滑点统计基准(旧行为); 定价不再用它
             # new_seen 仍记录新标的进组时刻, 供对账/诊断使用。
             if sym in old_targets and sym in old_seen:
                 st["new_seen"][sym] = old_seen[sym]
@@ -1418,12 +1389,9 @@ def main():
                     + f"\n目标权益 ${equity:,.0f}")
         print(f"[TARGET] {st['desired_qty']}")
 
-    # 2) 执行 (仅盘中且非手动) + 轮内快速复查(秒级扫好价)
+    # 2) 执行 (仅盘中且非手动)
     if st["targets"] and open_now and not MANUAL:
         execute(st, now_ny, equity)
-        n = fast_scan(st, now_ny, equity)
-        if n:
-            print(f"[FAST-SCAN] 轮内额外复查 {n} 轮")
 
     # 3) 对战账本: 起点固定 2026-10-21 (race3.py), **不再按新信号重新播种**。
     #    2026-12-08 用户明确: 收益率仍从 10-21 起算, 不因换数据源/了结重跑。
@@ -1469,8 +1437,10 @@ def main():
             print("[REPORT] 远端今日日报已发, 跳过(防多 runner 重复推送)")
             st["last_report"] = today
         else:
-            # b / c 不参与轮询, 日报前各补一次当天组合(失败沿用旧快照)
+            # 轮询主源 b 刚取过会自动跳过; a(原跟单源)和 c 不参与轮询,
+            # 日报前各补一次当天组合(失败沿用旧快照)
             refresh_strategy("b")
+            refresh_strategy("a")
             refresh_strategy("c")
             st["last_report"] = today
             write_report_flag(today)

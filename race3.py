@@ -95,7 +95,7 @@ def _blank() -> dict:
             "anchor": {"name": "基准", "note": "已了结", "base": BASE_ANCHOR,
                        "nav": ANCHOR_FROZEN, "frozen": True, "src": "real",
                        "t0": T0},
-            "alpaca": {"name": "Alpaca", "note": "纸面镜像 a",
+            "alpaca": {"name": "Alpaca", "note": "纸面镜像 b",
                        "base": BASE_ALPACA, "nav": BASE_ALPACA,
                        "frozen": False, "src": "real", "t0": T0},
             "sa": {"name": f"{s['a']} 组合", "note": "理论",

@@ -16,9 +16,10 @@
 20:00 之后的会话等到北京时间 9:00 补跑一轮发对战日报(固定北京时间
 9:00, 不随冬夏令时漂移)后退出。
 
-数据源是组合级快照(端点与编号都由运行时配置注入)。轮询只查主源 a;
-b/c 不参与轮询, 只在发日报前补取一次(alpaca_trade.refresh_strategy),
-所以每轮只有一次查询、没有错峰问题, 每日请求量约 500 次。
+数据源是组合级快照(端点与编号都由运行时配置注入)。2026-12-18 起
+轮询只查主源 b(10695, Alpaca 跟随它、调仓推送也推它); a/c 不参与轮询,
+只在发日报前补取一次(alpaca_trade.refresh_strategy), 每轮仍只有一次查询,
+没有错峰问题, 每日请求量约 500 次。
 唯一硬要求: 间隔不能是固定 90s —— 固定周期是脚本特征。实际间隔 =
 基准 + U(-5,5), 即 85~95s(盘前/盘后 175~185s), 每轮重新抽一次。
 
@@ -59,6 +60,7 @@ MAX_ITER = int(os.environ.get("LOOP_MAX_ITER", "0"))
 BOOST_ROUNDS = int(os.environ.get("LOOP_BOOST_ROUNDS", "3"))
 BOOST_INTERVAL = float(os.environ.get("LOOP_BOOST_INTERVAL", "20"))
 LATEST_FILE = os.path.join(os.environ.get("DATA_DIR", "data"), "latest.json")
+FOLLOW_SID = "b"          # 2026-12-18: 跟单与推送统一用 10695(别名 b)
 # 监控窗 = 美股 23/5(2026-12-06 起 SEC 批准): 周日 21:00 → 周五 20:00 NY,
 # 每天 20:00-21:00 休市 1 小时。旧版 4:00-20:00 只覆盖日间, 新增的隔夜
 # (21:00→次日 4:00 = 北京 10:00-17:00)完全漏掉 —— 策略隔夜调仓检测不到。
@@ -149,13 +151,13 @@ def commit_state(round_no: int):
 
 
 def run_round(full: bool = True):
-    """跑一轮: 只查主源 a -> 纸面账户镜像执行
+    """跑一轮: 只查主源 b(10695) -> 纸面账户镜像执行
 
-    b/c 不参与轮询(只在日报时查一次)。当日快照由 alpaca_trade.py 在发日报
+    a/c 不参与轮询(只在日报时查一次)。当日快照由 alpaca_trade.py 在发日报
     前补取(refresh_strategy), 这样每轮只有一次请求, 也不必错峰 —— 每日
     查询量从约 1,000 次降到约 500 次。
     """
-    run_step("strategy_action.py", ["--sid", "a"])
+    run_step("strategy_action.py", ["--sid", FOLLOW_SID])
     run_step("alpaca_trade.py")
 
 
