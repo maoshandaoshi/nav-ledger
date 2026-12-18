@@ -6,13 +6,12 @@ Alpaca 镜像跟单执行器 (paper)
   monitor 每轮写 data/latest.json (目标权重 + 同步总值 + 是否发生调仓)
   本脚本读取后, 在 Alpaca 模拟账户上镜像执行, 并记录"对战收益率"。
 
-执行策略 (2026-12-19 用户指定: 固定时间阶梯, 不再猜策略调仓时刻/价格):
+执行策略 (2026-12-19 用户指定: 一档等待, 超时市价, 不再猜策略调仓时刻/价格):
   策略快照只有持仓权重, 拿不到它真正的调仓时间和成交价, 所以按"我们"
-  发现目标后的等待时长每 5 分钟升一档:
-    0-5 分钟   买入挂 bid1 / 卖出挂 ask1   (第一档限价, 排队等成交)
-    5-10 分钟  市价限价单: 买挂 ask1 / 卖挂 bid1 (对手价限价, 立即成交)
+  发现目标后的等待时长分两段:
+    0-10 分钟  买入挂 bid1 / 卖出挂 ask1   (第一档限价, 排队等成交)
     10 分钟后  市价单成交                  (确保跟上; 延长时段不能市价单,
-                                             则留在市价限价单)
+                                             则留在买1/卖1 限价)
   在途挂单每轮重新定价: 换档强制撤旧挂新; 同档价格移动超过 0.1% 也重挂,
   撤单结果不明才暂停。
 
@@ -104,15 +103,13 @@ STALE_REFRESH_MIN = 60.0    # 信号超过 60 分钟视为陈旧: arrival 刷新
                             # 中间价, 否则锚点钉在几天前的价格上(周末/会话
                             # 中断后判断失真)。每 60 分钟最多刷新一次。
 
-# ---- 2026-12-19 跟单执行阶梯(用户指定: 每档 5 分钟) ----
-# 策略快照拿不到实际调仓时刻与成交价, 不再用 arrival 做定价锚点
+# ---- 2026-12-19 跟单执行规则(用户指定: 一档等待 10 分钟, 超时直接市价) ----
+# 策略快照拿不到实际调仓时刻与成交价, 不用 arrival 做定价锚点
 # (arrival 只保留作滑点统计基准, 口径一字不改):
-#   0-5 分钟   -> 买1 / 卖1 限价 (第一档)
-#   5-10 分钟  -> 以**进入该档那一刻的市场最新成交价**挂限价单
-#                 (固定锚定, 之后不再追价; 该时刻无最新价则退回中间价)
-#   10 分钟后  -> 市价单 (延长时段无市价单, 以当前最新成交价挂限价单)
+#   0-10 分钟  -> 买1 / 卖1 限价
+#   10 分钟后  -> 市价单 (延长时段无市价单, 留在买1/卖1 限价)
 # 不碰净值/账本/日报口径, 不改目标权重与风险特征, 不动交易军规。
-LADDER_STEP_MIN = _fenv("LADDER_STEP_MIN", 5.0)   # 每档等待窗口(分钟)
+LADDER_STEP_MIN = _fenv("LADDER_STEP_MIN", 10.0)  # 限价等待窗口(分钟)
 # 精确配置: int() 向下取整让每票平均少配半股, 累积成额外现金拖累。
 PRECISE_QTY = _fenv("PRECISE_QTY", 1.0)          # 0 = 回退 int()
 
@@ -338,7 +335,6 @@ def _parse_snapshot(s: dict) -> dict:
     if bid <= 0 or ask <= 0 or ask < bid:
         return {"ok": False}
     return {"ok": True, "bid": bid, "ask": ask, "mid": (bid + ask) / 2,
-            "last": lt,             # 最新成交价(0=无成交), 5-10 分钟档锚定价
             "bid_sz": max(0, int(q.get("bs") or 0)),
             "ask_sz": max(0, int(q.get("as") or 0)),
             "t": str((s.get("latestTrade") or {}).get("t") or "")}
@@ -454,26 +450,19 @@ def read_latest() -> dict:
 
 
 # ---------------- 执行引擎 ----------------
-def _plan_order(side: str, q: dict, wait_el: float, anchor=None) -> tuple:
-    """跟单阶梯, 返回 (模式, 限价或 None)。
+def _plan_order(side: str, q: dict, wait_el: float) -> tuple:
+    """跟单执行规则, 返回 (模式, 限价或 None)。
 
     wait_el = 该标的从**开始挂单**起已等待的分钟数(wait_since 独立计时),
               不是信号时刻起的全局时间。
-    0-5 分钟   buy 挂 bid1 / sell 挂 ask1          (第一档限价)
-    5-10 分钟  mktlimit: 限价 = 进入该档那一刻的最新成交价(anchor),
-               不用对手价(用户 2026-12-19 明确纠正)
-    >=10 分钟  market                               (市价单, 保证跟上)
-    anchor 由调用方在换档瞬间固化; 缺失(无成交)时退回中间价。
+    0-10 分钟   buy 挂 bid1 / sell 挂 ask1   (限价排队等成交)
+    >=10 分钟   market                        (市价单, 保证跟上)
     """
     bid, ask = q["bid"], q["ask"]
     if wait_el < LADDER_STEP_MIN:
         if side == "buy":
             return "bid1", round(bid, 2)
         return "ask1", round(ask, 2)
-    if wait_el < LADDER_STEP_MIN * 2:
-        px = anchor if (anchor and anchor > 0) else (
-            float(q.get("last") or 0) or q["mid"])
-        return "mktlimit", round(px, 2)
     return "market", None
 
 
@@ -509,9 +498,8 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
                now_ny, equity: float, quotes: dict | None = None):
     """把 sym 对齐到 desired 股。含撤单确认 + 挂单前复查, 保证不会重复下单。
 
-    2026-12-19 用户指定阶梯: 0-5 分钟买1/卖1 -> 5-10 分钟以上只有那一刻的
-    最新成交价挂限价单(固定锚定) -> 10 分钟后市价单(延长时段改最新成交价限价)。
-    计时从该标的开始挂单起独立计算。
+    2026-12-19 用户指定规则: 0-10 分钟买1/卖1 限价 -> 10 分钟后市价单
+    (延长时段留在买1/卖1 限价)。计时从该标的开始挂单起独立计算。
     """
     # 撤单结果不明的在途单: 宁可这轮不动, 也不冒叠单的风险
     if (st.get("pending") or {}).get(sym, {}).get("stuck"):
@@ -522,7 +510,6 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     remaining = desired - cur
     if remaining == 0:
         st.get("wait_since", {}).pop(sym, None)
-        st.get("ladder", {}).pop(sym, None)
         if sym in oo:
             res = cancel_and_confirm(sym)
             print(f"[CANCEL] {sym} 已到位({cur}), 撤残余挂单 -> {res}")
@@ -592,35 +579,19 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         st["arrival"][sym] = arrival
         ats[sym] = now_ts
 
-    # ---- 三档时间阶梯: 买1/卖1 等 5 分钟 -> 市价限价单等 5 分钟 -> 市价单 ----
+    # ---- 时间规则: 买1/卖1 限价等 10 分钟 -> 市价单 ----
     ws = st.setdefault("wait_since", {})
     since = float(ws.get(sym) or 0)
     if since <= 0:
         since = now_ts
         ws[sym] = now_ts
     wait_el = (now_ts - since) / 60
-    # ---- 5-10 分钟档锚定: 换档那一刻的 market latest trade price, 之后固定 ----
-    anchor = None
-    if LADDER_STEP_MIN <= wait_el < LADDER_STEP_MIN * 2:
-        lad = st.setdefault("ladder", {})
-        a = lad.get(sym) or {}
-        if a.get("since") == since and float(a.get("px") or 0) > 0:
-            anchor = float(a["px"])
-        else:
-            lx = float(q.get("last") or 0)
-            anchor = round(lx if lx > 0 else q["mid"], 2)
-            lad[sym] = {"since": since, "px": anchor,
-                        "ts": f"{now_ny:%F %H:%M:%S}", "src": "last" if lx > 0 else "mid"}
-            print(f"[LADDER] {sym} 进入 5-10 分钟档, 锚定最新成交价 {anchor:.2f}"
-                  f"{'' if lx > 0 else ' (无最新成交, 取中间价)'}")
-    mode, px = _plan_order(side, q, wait_el, anchor)
+    mode, px = _plan_order(side, q, wait_el)
     if mode == "market" and not regular_hours(now_ny):
-        # 延长时段 Alpaca 不收市价单, 用当前最新成交价挂限价单代替
-        st.get("ladder", {}).pop(sym, None)   # 离开 5-10 档, 锚定失效
-        lx = float(q.get("last") or 0)
-        mode = "mktlimit"
-        px = round(lx if lx > 0 else q["mid"], 2)
-        print(f"[LADDER] {sym} 延长时段不支持市价单, 改最新成交价限价 @ {px}")
+        # 延长时段 Alpaca 不收市价单, 留在买1/卖1 限价
+        mode = "bid1" if side == "buy" else "ask1"
+        px = round(q["bid"] if side == "buy" else q["ask"], 2)
+        print(f"[LADDER] {sym} 延长时段不支持市价单, 留在 {mode} @ {px}")
     is_market = (mode == "market")
     px_est = px if (px and px > 0) else (q["ask"] if side == "buy" else q["bid"])
     if px_est <= 0:
@@ -707,7 +678,6 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         st["pending"].pop(sym, None)
         if fq >= qty:
             ws.pop(sym, None)
-            st.get("ladder", {}).pop(sym, None)
 
 
 def elapsed_min(now_ny, st: dict) -> float:
@@ -1380,7 +1350,6 @@ def main():
         st["arrival"] = {}          # 滑点统计基准, 也是唯一定价锚点
         st["arrival_ts"] = {}
         st["wait_since"] = {}       # 新目标: 各标的等待窗重新计时
-        st["ladder"] = {}           # 阶梯锚定价随新目标一起作废
         st["new_seen"] = {}
         # 新目标到来: 撤销全部在途挂单(旧目标作废), 按新目标重新对账
         for sym, p in list(st["pending"].items()):
