@@ -314,6 +314,32 @@ def set_alpaca(st: dict, equity: float):
     a["ts"] = datetime.now(NY).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def reset_alpaca(nav: float, note: str = "账户切换: 从当前权益重新起算"):
+    """执行账户切换(纸面 <-> 实盘)时重置 Alpaca 选手。
+
+    两个账户的收益率不能拼成一条曲线: 清空该选手的历史净值/逐票贡献/
+    当日贡献, 以切换时的真实权益为起点重新起算; history 里旧的 alpaca
+    数值一并删除(否则"当日收益"会拿实盘权益去比纸面昨天的净值)。
+    设 adj 标记阻止 _adj_alpaca 再乘一次历史校正系数(幂等)。
+    """
+    r3 = load()
+    ts = datetime.now(NY)
+    a = r3["athletes"].setdefault("alpaca", {})
+    a.clear()
+    a.update({
+        "name": "Alpaca", "note": note,
+        "base": float(nav), "nav": float(nav), "base_orig": float(nav),
+        "frozen": False, "src": "real",
+        "t0": ts.strftime("%Y-%m-%d %H:%M"),
+        "adj": note,
+    })
+    for row in (r3.get("history") or []):
+        if isinstance(row, dict):
+            row.pop("alpaca", None)
+    save(r3)
+    return r3
+
+
 def freeze_anchor(st: dict, nav: float):
     a = st["athletes"]["anchor"]
     if nav and nav > 0:

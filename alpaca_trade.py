@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Alpaca 镜像跟单执行器 (paper)
-=============================
+Alpaca 镜像跟单执行器 (纸面 / 实盘)
+===================================
 配合 follow_action.py (监控基准持仓) 使用:
   monitor 每轮写 data/latest.json (目标权重 + 同步总值 + 是否发生调仓)
-  本脚本读取后, 在 Alpaca 模拟账户上镜像执行, 并记录"对战收益率"。
+  本脚本读取后, 在 Alpaca 账户上镜像执行, 并记录"对战收益率"。
+  执行账户由 EXEC_KEY 前缀自动识别: AK...=实盘 api.alpaca.markets,
+  PK...=纸面 paper-api.alpaca.markets; 也可用 EXEC_BASE 显式覆盖。
 
 执行策略 (2026-12-19 用户指定: 一档等待, 超时市价, 不再猜策略调仓时刻/价格):
   策略快照只有持仓权重, 拿不到它真正的调仓时间和成交价, 所以按"我们"
@@ -28,7 +30,8 @@ Alpaca 镜像跟单执行器 (paper)
   - 滑点 = (到达价-成交价)/到达价 (买) —— 正值 = 买得比信号到达时便宜
 
 环境变量:
-  EXEC_KEY / EXEC_SECRET   Alpaca paper 凭证 (必须)
+  EXEC_KEY / EXEC_SECRET   Alpaca 凭证 (必须; AK=实盘 / PK=纸面)
+  EXEC_BASE                可选: 覆盖交易端点(默认按 key 前缀自动选)
   STRATEGY_CONF            目标别名 a/b/c -> 真实编号 (必须)
   NOTIFY_URL                   推送地址 (可选, 多个用 英文逗号/分号/换行 分隔)
   NOTIFY_URL_2            飞书机器人地址 (可选, 与 NOTIFY_URL 并存)
@@ -73,7 +76,20 @@ EXEC_SECRET = os.environ.get("EXEC_SECRET", "").strip()
 NOTIFY_URL = os.environ.get("NOTIFY_URL", "").strip()
 MANUAL = os.environ.get("MANUAL", "").strip().lower() in ("1", "true", "yes")
 
-BASE = "https://paper-api.alpaca.markets/v2"
+# ---- 交易端点: 实盘/纸面自动识别 (2026-12-19 实盘就绪) ----------------
+# Alpaca 实盘 key 以 AK 开头、纸面 key 以 PK 开头, 端点不同:
+#   实盘 https://api.alpaca.markets/v2   纸面 https://paper-api.alpaca.markets/v2
+# 以前这里写死 paper 端点 -> 把 EXEC_KEY/EXEC_SECRET 换成实盘 key 会 401。
+# 需要强制指定时用 EXEC_BASE 覆盖(例如自建 mock)。
+_EXEC_BASE_ENV = os.environ.get("EXEC_BASE", "").strip().rstrip("/")
+if _EXEC_BASE_ENV:
+    BASE = _EXEC_BASE_ENV
+elif ALPACA_KEY.startswith("AK"):
+    BASE = "https://api.alpaca.markets/v2"
+else:
+    BASE = "https://paper-api.alpaca.markets/v2"
+IS_LIVE = "paper-api" not in BASE
+MODE = "live" if IS_LIVE else "paper"
 DATA = "https://data.alpaca.markets/v2"
 
 # ---------------- 执行参数 (客观规则, 可调) ----------------
@@ -144,6 +160,24 @@ def regular_hours(now_ny) -> bool:
         return False
     t = now_ny.hour * 60 + now_ny.minute
     return 9 * 60 + 30 <= t < 16 * 60
+
+
+def regular_session_open(now_ny) -> bool:
+    """此刻是否真的处于常规连续竞价(含节假日/半日市提前收盘判定)。
+
+    本地 regular_hours 只看星期与钟点, 节假日(如感恩节)也会认为 9:30-16:00
+    在交易 —— 实盘此时下市价单会被拒/挂到下一交易日。这里在本地窗口内再问
+    一次 Alpaca /clock 的 is_open; 查询失败沿用本地判断(fail-open, 不卡死)。
+    """
+    if not regular_hours(now_ny):
+        return False
+    try:
+        j = api_get("/clock")
+        if isinstance(j, dict) and "is_open" in j:
+            return bool(j.get("is_open"))
+    except Exception as e:
+        print(f"[CLOCK] 查询失败 {type(e).__name__}, 沿用本地时段判断")
+    return True
 
 
 def webhook_urls() -> list:
@@ -271,17 +305,6 @@ def cancel_by_id(oid: str) -> str:
     except Exception as e:
         print(f"[WARN] cancel_by_id {oid[:8]}: {e}")
         return "fail"
-
-
-def cancel_symbol(sym):
-    try:
-        r = SESSION.delete(f"{BASE}/orders", headers=_hdr(),
-                            params={"symbol": sym}, timeout=15)
-        # 207 = 已无该票挂单
-        if r.status_code not in (200, 204, 207):
-            print(f"[WARN] cancel {sym}: {r.status_code} {r.text[:80]}")
-    except Exception as e:
-        print(f"[WARN] cancel {sym}: {e}")
 
 
 def place_limit(sym, side, qty, px):
@@ -439,6 +462,33 @@ def save_state(st):
         json.dump(st, f, ensure_ascii=False, indent=1)
 
 
+def _reset_trading_state(st: dict):
+    """纸面 <-> 实盘 切换时清空镜像交易状态(2026-12-19 实盘就绪)。
+
+    纸面账户留下的 targets/desired_qty(按纸面权益算的股数)、pending 订单号、
+    arrival/滑点统计、日报标记 全部属于另一个账户, 绝不能带到实盘:
+    不清空就会按纸面权益的目标股数去操作实盘, 或用纸面订单号撤单。
+    清空后 src=None, 下一份 latest.json 会触发一次强制重设目标(按实盘权益)。
+    """
+    st.update({
+        "targets": {}, "desired_qty": {}, "arrival": {}, "arrival_ts": {},
+        "wait_since": {}, "pending": {}, "new_seen": {}, "skip_reasons": {},
+        "warned": {}, "seen_fills": [], "last_fill_check": None,
+        "last_report": None, "src": None, "target_src_ts": None,
+        "target_ts": None,
+        "exec": {"fills": 0, "buy_notional": 0, "buy_slip": 0,
+                 "sell_notional": 0, "sell_slip": 0},
+    })
+
+
+def _acct_blocked(acct: dict) -> str:
+    """实盘账户被标记禁交易/冻结时返回字段名, 否则返回空串。"""
+    for k in ("trading_blocked", "account_blocked", "trade_suspended_by_user"):
+        if acct.get(k):
+            return k
+    return ""
+
+
 def read_latest() -> dict:
     if os.path.exists(LATEST_FILE):
         try:
@@ -479,7 +529,8 @@ def cancel_and_confirm(sym: str, wait_s: float = 4.0) -> str:
     mine = [o for o in (open_orders() or []) if o.get("symbol") == sym]
     if not mine:
         return "cancelled"
-    cancel_symbol(sym)
+    for o in mine:
+        cancel_by_id(o.get("id") or "")
     deadline = time.time() + wait_s
     while time.time() < deadline:
         left = [o for o in (open_orders() or []) if o.get("symbol") == sym]
@@ -495,7 +546,8 @@ def cancel_and_confirm(sym: str, wait_s: float = 4.0) -> str:
 
 
 def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
-               now_ny, equity: float, quotes: dict | None = None):
+               now_ny, equity: float, quotes: dict | None = None,
+               reg_open: bool | None = None):
     """把 sym 对齐到 desired 股。含撤单确认 + 挂单前复查, 保证不会重复下单。
 
     2026-12-19 用户指定规则: 0-10 分钟买1/卖1 限价 -> 10 分钟后市价单
@@ -526,7 +578,8 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     # 的延长时段; 之外拿到的是**陈旧盘口**, 拿它挂单等于盲飞(限价挂在
     # 早已不存在的价位上)。常规时段不受影响 —— 那时 latestTrade 也可能
     # 因冷门票超过 10 分钟没成交, 但那是连续竞价的真实状态。
-    if not regular_hours(now_ny) and q.get("t"):
+    reg = regular_hours(now_ny) if reg_open is None else bool(reg_open)
+    if not reg and q.get("t"):
         try:
             ts = re.sub(r"\.(\d{6})\d+", r".\1",
                         str(q["t"]).replace("Z", "+00:00"))
@@ -587,8 +640,9 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         ws[sym] = now_ts
     wait_el = (now_ts - since) / 60
     mode, px = _plan_order(side, q, wait_el)
-    if mode == "market" and not regular_hours(now_ny):
-        # 延长时段 Alpaca 不收市价单, 留在买1/卖1 限价
+    if mode == "market" and not reg:
+        # 非连续竞价(延长时段/节假日/半日市已收盘): Alpaca 不收市价单,
+        # 留在买1/卖1 限价
         mode = "bid1" if side == "buy" else "ask1"
         px = round(q["bid"] if side == "buy" else q["ask"], 2)
         print(f"[LADDER] {sym} 延长时段不支持市价单, 留在 {mode} @ {px}")
@@ -742,10 +796,19 @@ def execute(st: dict, now_ny, equity: float):
     st["skip_reasons"] = {}      # 每轮重置: 只反映本轮未下单的原因
 
     held = positions_map()
-    st["_cash"] = float((account() or {}).get("cash") or 0)
+    acct = account() or {}
+    cash = float(acct.get("cash") or 0)
+    bp = float(acct.get("buying_power") or 0)
+    mult = str(acct.get("multiplier") or "").strip()
+    # 可用买入资金: 纸面账户/现金账户用 cash(不用未交收资金, 避免 GFV);
+    # 实盘保证金账户 cash 可能为负或未反映保证金购买力, 用 buying_power
+    # (仓位仍按 equity×权重 定股数, 不会因此加杠杆)。
+    st["_cash"] = max(
+        bp if (IS_LIVE and mult not in ("", "1", "1.0")) else cash, 0.0)
     print(f"[EXEC] elapsed={elapsed_min(now_ny, st):.0f}min "
           f"targets={len(targets)} held={len(held)} open_orders={len(oo)} "
-          f"pending={len(st['pending'])} cash={st['_cash']:,.2f}")
+          f"pending={len(st['pending'])} cash={cash:,.2f} "
+          f"bp={bp:,.2f} cap={st['_cash']:,.2f}")
 
     # 待处理清单 = 目标内股票 + 已持仓但不在目标里的股票(同步清仓了的, 必须同步清仓)
     work = {sym: st["desired_qty"].get(sym, 0) for sym in targets}
@@ -754,10 +817,11 @@ def execute(st: dict, now_ny, equity: float):
             work[sym] = 0
             print(f"[CLEANUP] {sym} 不在同步目标中, 计划清仓 {held[sym]} 股")
 
-    # 2026-12-11: 一轮一次批量取全部待处理标的的盘口, 同一点报价。
-    # 逐票取价会让十几只票的首末行情差几十秒, "更便宜/更贵"三态判断失真。
+    # ---- 一轮一次批量取全部待处理标的的盘口, 同一点报价 ----
     quotes = quotes_of(list(work))
     print(f"[EXEC] 批量盘口 {len(quotes)}/{len(work)} 票, 同一时点")
+    # 常规时段是否真开市(含节假日/提前收盘); 每轮只问一次 /clock
+    reg_open = regular_session_open(now_ny)
 
     # ---- 2026-12-12 修复①: 目标股数被"瞬时缺价"永久钉死为 0 ----
     # 新信号到来时 main() 逐票取 arrival, 某票若当时盘口取不到价, 就会
@@ -798,7 +862,8 @@ def execute(st: dict, now_ny, equity: float):
             print(f"[PENDING] {sym} 在途单状态不明({p.get('side')} "
                   f"{p.get('qty')}@{p.get('px')}), 本轮跳过")
             continue
-        _order_one(st, sym, work[sym], held, oo, now_ny, equity, quotes=quotes)
+        _order_one(st, sym, work[sym], held, oo, now_ny, equity,
+                   quotes=quotes, reg_open=reg_open)
 
     sk = st.get("skip_reasons") or {}
     if sk:
@@ -1325,8 +1390,30 @@ def main():
     acct = account()
     equity = float(acct.get("portfolio_value") or 0)
     held = positions_map()
-    print(f"[ACCT] equity={equity:,.2f} cash={float(acct.get('cash') or 0):,.2f} "
-          f"positions={len(held)}")
+    print(f"[ACCT] mode={MODE} equity={equity:,.2f} "
+          f"cash={float(acct.get('cash') or 0):,.2f} "
+          f"bp={float(acct.get('buying_power') or 0):,.2f} "
+          f"mult={acct.get('multiplier')} positions={len(held)}")
+    if IS_LIVE:
+        print(f"[ACCT] pdt={acct.get('pattern_day_trader')} "
+              f"daytrade_count={acct.get('daytrade_count')} "
+              f"shorting_enabled={acct.get('shorting_enabled')}")
+    blocked = _acct_blocked(acct)
+    if blocked:
+        print(f"[ACCT-BLOCKED] 账户 {blocked}=true, 本轮不下单(仍更新账本/日报)")
+
+    # 账户模式切换(纸面 <-> 实盘): 另一账户的交易状态一律作废
+    mode_switched = False
+    prev_mode = st.get("acct_mode")
+    if prev_mode != MODE:
+        if prev_mode is None and MODE == "paper":
+            st["acct_mode"] = MODE     # 旧状态本来就是纸面: 只补标记, 不清状态
+        else:
+            print(f"[MODE] 执行账户 {prev_mode or '未知'} -> {MODE}: "
+                  f"清空旧交易状态, 对战账本 Alpaca 选手按当前权益重新起算")
+            _reset_trading_state(st)
+            st["acct_mode"] = MODE
+            mode_switched = True
 
     # 1) 新调仓信号 -> 固定目标 (用信号时刻的权重与权益, 防止行情漂移导致的反复交易)
     #    2026-12-08: 数据源从基准同步换成策略主组合。latest.json 每轮都会重写、
@@ -1379,8 +1466,8 @@ def main():
                     + f"\n目标权益 ${equity:,.0f}")
         print(f"[TARGET] {st['desired_qty']}")
 
-    # 2) 执行 (仅盘中且非手动)
-    if st["targets"] and open_now and not MANUAL:
+    # 2) 执行 (仅盘中且非手动; 账户被禁交易时只更新账本/日报)
+    if st["targets"] and open_now and not MANUAL and not blocked:
         execute(st, now_ny, equity)
 
     # 3) 对战账本: 起点固定 2026-10-21 (race3.py), **不再按新信号重新播种**。
@@ -1389,6 +1476,10 @@ def main():
     try:
         import race3
         r3 = race3.load()
+        if mode_switched:
+            # 纸面历史与实盘权益不能拼成一条收益曲线: Alpaca 选手从实盘起算
+            race3.reset_alpaca(equity, "实盘镜像 b" if IS_LIVE else "纸面镜像 b")
+            r3 = race3.load()
         race3.set_alpaca(r3, equity)
         race3.mark(r3)
         race3.save(r3)
