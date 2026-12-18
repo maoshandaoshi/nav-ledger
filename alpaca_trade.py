@@ -6,14 +6,13 @@ Alpaca 镜像跟单执行器 (paper)
   monitor 每轮写 data/latest.json (目标权重 + 同步总值 + 是否发生调仓)
   本脚本读取后, 在 Alpaca 模拟账户上镜像执行, 并记录"对战收益率"。
 
-执行策略 (2026-12-18 用户指定: 固定时间阶梯, 不再猜策略调仓时刻/价格):
+执行策略 (2026-12-19 用户指定: 固定时间阶梯, 不再猜策略调仓时刻/价格):
   策略快照只有持仓权重, 拿不到它真正的调仓时间和成交价, 所以按"我们"
-  发现目标后的等待时长分三档:
-    0-10 分钟   买入挂 bid2 / 卖出挂 ask2   (更优价, 等对手来成交)
-    10-20 分钟  买入挂 bid1 / 卖出挂 ask1   (贴盘口, 提高成交概率)
-    20 分钟后   市价单成交                  (确保跟上; 延长时段不能市价单,
-                                             则留在 bid1/ask1 限价)
-  买2/卖2: 免费 IEX 盘口只有最优一档(无 L2 深度), 在 bid1/ask1 外推 1 tick。
+  发现目标后的等待时长每 5 分钟升一档:
+    0-5 分钟   买入挂 bid1 / 卖出挂 ask1   (第一档限价, 排队等成交)
+    5-10 分钟  市价限价单: 买挂 ask1 / 卖挂 bid1 (对手价限价, 立即成交)
+    10 分钟后  市价单成交                  (确保跟上; 延长时段不能市价单,
+                                             则留在市价限价单)
   在途挂单每轮重新定价: 换档强制撤旧挂新; 同档价格移动超过 0.1% 也重挂,
   撤单结果不明才暂停。
 
@@ -105,16 +104,14 @@ STALE_REFRESH_MIN = 60.0    # 信号超过 60 分钟视为陈旧: arrival 刷新
                             # 中间价, 否则锚点钉在几天前的价格上(周末/会话
                             # 中断后判断失真)。每 60 分钟最多刷新一次。
 
-# ---- 2026-12-18 跟单执行阶梯(用户指定) --------------------------------
+# ---- 2026-12-19 跟单执行阶梯(用户指定, 2026-12-18 版改为每档 5 分钟) ----
 # 策略快照拿不到实际调仓时刻与成交价, 不再用 arrival 做定价锚点
 # (arrival 只保留作滑点统计基准, 口径一字不改):
-#   0-10 分钟  -> 买 bid2 / 卖 ask2
-#   10-20 分钟 -> 买 bid1 / 卖 ask1
-#   20 分钟后  -> 市价单 (延长时段无市价单, 退回 bid1/ask1 限价)
-# 买2/卖2 无 L2 深度可读, 按最优买卖价外推 1 tick。
+#   0-5 分钟   -> 买1 / 卖1 限价 (第一档)
+#   5-10 分钟  -> 市价限价单: 买挂卖1 / 卖挂买1 (对手价, 立即成交)
+#   10 分钟后  -> 市价单 (延长时段无市价单, 退回市价限价单)
 # 不碰净值/账本/日报口径, 不改目标权重与风险特征, 不动交易军规。
-LADDER_STEP_MIN = _fenv("LADDER_STEP_MIN", 10.0)  # 每档等待窗口(分钟)
-LADDER_TICK = _fenv("LADDER_TICK", 0.01)          # 买2/卖2 外推步长
+LADDER_STEP_MIN = _fenv("LADDER_STEP_MIN", 5.0)   # 每档等待窗口(分钟)
 # 精确配置: int() 向下取整让每票平均少配半股, 累积成额外现金拖累。
 PRECISE_QTY = _fenv("PRECISE_QTY", 1.0)          # 0 = 回退 int()
 
@@ -460,19 +457,19 @@ def _plan_order(side: str, q: dict, wait_el: float) -> tuple:
 
     wait_el = 该标的从**开始挂单**起已等待的分钟数(wait_since 独立计时),
               不是信号时刻起的全局时间。
-    0-10 分钟   buy 挂 bid2 / sell 挂 ask2  (1 tick 外推, 更优价等成交)
-    10-20 分钟  buy 挂 bid1 / sell 挂 ask1  (贴盘口)
-    >=20 分钟   market                      (市价单, 保证跟上)
+    0-5 分钟   buy 挂 bid1 / sell 挂 ask1        (第一档限价)
+    5-10 分钟  mktlimit: buy 挂 ask / sell 挂 bid (市价限价单, 对手价)
+    >=10 分钟  market                             (市价单, 保证跟上)
     """
     bid, ask = q["bid"], q["ask"]
     if wait_el < LADDER_STEP_MIN:
         if side == "buy":
-            return "bid2", round(max(bid - LADDER_TICK, 0.01), 2)
-        return "ask2", round(ask + LADDER_TICK, 2)
-    if wait_el < LADDER_STEP_MIN * 2:
-        if side == "buy":
             return "bid1", round(bid, 2)
         return "ask1", round(ask, 2)
+    if wait_el < LADDER_STEP_MIN * 2:
+        if side == "buy":
+            return "mktlimit", round(ask, 2)
+        return "mktlimit", round(bid, 2)
     return "market", None
 
 
@@ -508,8 +505,8 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
                now_ny, equity: float, quotes: dict | None = None):
     """把 sym 对齐到 desired 股。含撤单确认 + 挂单前复查, 保证不会重复下单。
 
-    2026-12-18 用户指定阶梯: 0-10 分钟买2/卖2 -> 10-20 分钟买1/卖1 ->
-    20 分钟后市价单(延长时段退回买1/卖1)。计时从该标的开始挂单起独立计算。
+    2026-12-19 用户指定阶梯: 0-5 分钟买1/卖1 -> 5-10 分钟市价限价单 ->
+    10 分钟后市价单(延长时段退回市价限价单)。计时从该标的开始挂单起独立计算。
     """
     # 撤单结果不明的在途单: 宁可这轮不动, 也不冒叠单的风险
     if (st.get("pending") or {}).get(sym, {}).get("stuck"):
@@ -589,7 +586,7 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         st["arrival"][sym] = arrival
         ats[sym] = now_ts
 
-    # ---- 三档时间阶梯: 买2/卖2 等 10 分钟 -> 买1/卖1 等 10 分钟 -> 市价单 ----
+    # ---- 三档时间阶梯: 买1/卖1 等 5 分钟 -> 市价限价单等 5 分钟 -> 市价单 ----
     ws = st.setdefault("wait_since", {})
     since = float(ws.get(sym) or 0)
     if since <= 0:
@@ -598,10 +595,10 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     wait_el = (now_ts - since) / 60
     mode, px = _plan_order(side, q, wait_el)
     if mode == "market" and not regular_hours(now_ny):
-        # 延长时段 Alpaca 不收市价单, 留在最接近成交的一档限价
-        mode = "bid1" if side == "buy" else "ask1"
-        px = round(q["bid"] if side == "buy" else q["ask"], 2)
-        print(f"[LADDER] {sym} 延长时段不支持市价单, 保持在 {mode}")
+        # 延长时段 Alpaca 不收市价单, 用市价限价单(对手价)代替
+        mode = "mktlimit"
+        px = round(q["ask"] if side == "buy" else q["bid"], 2)
+        print(f"[LADDER] {sym} 延长时段不支持市价单, 改市价限价单 @ {px}")
     is_market = (mode == "market")
     px_est = px if (px and px > 0) else (q["ask"] if side == "buy" else q["bid"])
     if px_est <= 0:
