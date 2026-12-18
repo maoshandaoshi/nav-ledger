@@ -526,14 +526,23 @@ def cancel_and_confirm(sym: str, wait_s: float = 4.0) -> str:
     此时 Alpaca 撤单返回 404/422, 若忽略结果直接挂新单就会双重成交
     (2026-10-13 PDD 因此被买 3 次: 83.50/83.57/83.67 各 228 股)。
     """
-    mine = [o for o in (open_orders() or []) if o.get("symbol") == sym]
+    oo0 = open_orders()
+    if oo0 is None:
+        # 查询失败不能当成"没有挂单" -> 保守返回 failed(本轮不挂新单)
+        print(f"[CANCEL] {sym} open_orders 查询失败, 无法确认撤单")
+        return "failed"
+    mine = [o for o in oo0 if o.get("symbol") == sym]
     if not mine:
         return "cancelled"
     for o in mine:
         cancel_by_id(o.get("id") or "")
     deadline = time.time() + wait_s
     while time.time() < deadline:
-        left = [o for o in (open_orders() or []) if o.get("symbol") == sym]
+        oo1 = open_orders()
+        if oo1 is None:                  # 查询失败: 继续等到超时, 不提前判成功
+            time.sleep(0.5)
+            continue
+        left = [o for o in oo1 if o.get("symbol") == sym]
         if not left:
             return "cancelled"
         if any(float(o.get("filled_qty") or 0) > 0 for o in left):
