@@ -14,7 +14,8 @@ Alpaca 镜像跟单执行器 (纸面 / 实盘)
     0-10 分钟  买入挂 bid1 / 卖出挂 ask1   (第一档限价, 排队等成交)
     10 分钟后  市价单成交                  (确保跟上; 延长时段不能市价单,
                                              则留在买1/卖1 限价)
-  在途挂单每轮重新定价: 换档强制撤旧挂新; 同档价格移动超过 0.1% 也重挂,
+  在途挂单每轮重新定价: 换档强制撤旧挂新; 0-5 分钟内同档价格移动超过 0.1%
+  才重挂(保队列); 进入第 5 分钟半程点后取消死区, 每轮对齐当前买1/卖1,
   撤单结果不明才暂停。
 
 流动性护栏 (避免在成交差的票上付出过大冲击成本):
@@ -126,6 +127,10 @@ STALE_REFRESH_MIN = 60.0    # 信号超过 60 分钟视为陈旧: arrival 刷新
 #   10 分钟后  -> 市价单 (延长时段无市价单, 留在买1/卖1 限价)
 # 不碰净值/账本/日报口径, 不改目标权重与风险特征, 不动交易军规。
 LADDER_STEP_MIN = _fenv("LADDER_STEP_MIN", 10.0)  # 限价等待窗口(分钟)
+# 2026-12-20 用户指定: 第 5 分钟起把挂单价对齐到"当时此刻"的买1/卖1。
+# 0-5 分钟仍用 REPLACE_EPS(0.1%) 死区保队列; >=5 分钟任意 1 分钱变动都
+# 撤旧挂新, 避免单边行情里挂单停在原价、10 分钟后只能市价追。
+LADDER_MID_MIN = _fenv("LADDER_MID_MIN", 5.0)     # 半程对齐点(分钟)
 # 精确配置: int() 向下取整让每票平均少配半股, 累积成额外现金拖累。
 PRECISE_QTY = _fenv("PRECISE_QTY", 1.0)          # 0 = 回退 int()
 
@@ -681,10 +686,16 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
         same_kind = ((not is_market) and exist.get("side") == side
                      and str(exist.get("type") or "limit") == "limit")
         old_px = float(exist.get("limit_price") or 0)
-        if (same_kind and prev_p.get("mode") == mode and old_px > 0
-                and abs(old_px - px) / old_px < REPLACE_EPS):
+        diff = abs(old_px - px) if px else None
+        keep = (same_kind and prev_p.get("mode") == mode and old_px > 0
+                and (diff < 1e-9
+                     or (wait_el < LADDER_MID_MIN and diff / old_px < REPLACE_EPS)))
+        if keep:
             print(f"[KEEP] {sym} 挂单 {old_px} 仍有效 ({mode})")
             return
+        if diff is not None and diff >= 1e-9 and wait_el >= LADDER_MID_MIN:
+            print(f"[REPRICE] {sym} 第 {wait_el:.1f} 分钟对齐当前 {mode}: "
+                  f"{old_px:.2f} -> {px:.2f}")
         res = cancel_and_confirm(sym)
         if res != "cancelled":
             # 旧单成交中/撤不掉: 绝不叠加新单, 交给下一轮重新对账
