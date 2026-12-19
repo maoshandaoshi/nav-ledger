@@ -373,7 +373,9 @@ def process(token: str, sid: str, observe: bool, no_push: bool):
             # b 的起算日已统一到 T0(race3._adj_sb), 不再 force_base_now
             # —— 否则会用"首次可测算日"覆盖掉 T0 起点。
             race3.update_strategy(r3, key, weights, prices)
-            race3.mark(r3)
+            # 不再每轮 mark：history 是"日终快照"，只在日报前统一记一次
+            # (race3.mark 由 alpaca_trade.main 的日报分支调用)，避免同日
+            # 被盘后轮次覆盖、周日开盘写出幽灵行。
             race3.save(r3)
             a = r3["athletes"][key]
             print(f"[RACE3] {key} nav={a['nav']:,.2f} "

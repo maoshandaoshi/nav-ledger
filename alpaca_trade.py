@@ -1501,7 +1501,7 @@ def main():
             race3.reset_alpaca(equity, "实盘镜像 b" if IS_LIVE else "纸面镜像 b")
             r3 = race3.load()
         race3.set_alpaca(r3, equity)
-        race3.mark(r3)
+        # 日终快照 history 只在日报分支写一次（见下方），每轮不再 mark
         race3.save(r3)
         print(f"[RACE3] t0={r3['t0']} " + " ".join(
             f"{k}={race3.ret_of(v)*100:+.2f}%"
@@ -1545,10 +1545,31 @@ def main():
             refresh_strategy("c")
             st["last_report"] = today
             write_report_flag(today)
+            # ---- 日终快照: history 每天只在这里写一次 ----
+            # 顺序: 先把 a/b/c 的账本与 Alpaca 权益在同一时刻定稿 -> 写快照 ->
+            # 用这份快照算"当日收益" -> 发完把当日贡献清零。
+            # 这样标题"当日收益"、持仓表"当日贡献"、下一天的分母三者同源。
+            try:
+                import race3
+                eq2 = float((account() or {}).get("portfolio_value") or 0)
+                if eq2 > 0:
+                    equity = eq2
+                r3 = race3.load()
+                race3.set_alpaca(r3, equity)
+                race3.mark(r3, day=today)
+                race3.save(r3)
+            except Exception as e:
+                print(f"[RACE3] 日终快照失败 {type(e).__name__}: {e}")
             # 2026-12-11: 标题只写美东日期会被北京用户误读成"晚了一天",
             # 双时区并列, 与调仓推送口径一致。
             push(f"对战日报 美东{now_ny:%m-%d} / 北京{now_bj:%m-%d}",
                  "\n".join(report_lines(st, latest, equity)))
+            try:
+                r3 = race3.load()
+                race3.reset_day_contrib(r3)
+                race3.save(r3)
+            except Exception as e:
+                print(f"[RACE3] 清零当日贡献失败 {type(e).__name__}: {e}")
 
     save_state(st)
     print("[DONE]")

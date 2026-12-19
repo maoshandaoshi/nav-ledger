@@ -231,8 +231,10 @@ def px_of(syms: list) -> dict:
             for s, sn in snaps.items():
                 if not isinstance(sn, dict):
                     continue
+                # 不再退回 prevDailyBar：那是**昨天**的收盘价，当成今天用会
+                # 让当天涨跌记 0、隔天一次性补上（每日收益错位）。缺价就跳过，
+                # 由 update_strategy 保留上次基准价、下次取到再补。
                 px = ((sn.get("dailyBar") or {}).get("c")
-                      or (sn.get("prevDailyBar") or {}).get("c")
                       or (sn.get("latestTrade") or {}).get("p"))
                 if px:
                     out[str(s).upper()] = float(px)
@@ -276,11 +278,15 @@ def update_strategy(st: dict, key: str, weights: dict, prices: dict,
     # 只能用账本逐轮按当时权重累计(Σ w_t × Δp_t), 不能用当前权重回推历史
     # (那正是被否决的后视偏差: 当前防御组合回推 10-21 只有 +0.87% vs 真实 -15.41%)。
     # 逐轮累计与净值推进用的是同一份 w/p, 所以 Σ contrib 会收敛到 nav 收益。
+    # 当日贡献不再按"纽约日历日 0 点"翻页（与 20:00 的日终快照窗口错位：
+    # 20:00-24:00 的涨跌会落进前一天桶，导致持仓表合计 ≠ 标题"当日收益"）。
+    # 改为与日终快照同节拍：每次日报发完由 reset_day_contrib 清零，之后累计
+    # 到下一条快照。这里只做零值建账/累加。
     day = (now or datetime.now(NY)).strftime("%Y-%m-%d")
     contrib = a.setdefault("contrib", {})           # {sym: 累计贡献(小数)}
     dc = a.setdefault("day_contrib", {"d": day, "v": {}})
-    if dc.get("d") != day:                          # 跨日: 当日贡献归零
-        dc = a["day_contrib"] = {"d": day, "v": {}}
+    if not dc.get("d"):
+        dc["d"] = day
     # 先把当前持仓的票种零值建账: 否则 b/c 这种"每天只取一次快照"的组合,
     # 第一次调用时 last_px 为空、跳过累计, 连键都不存在, 日报持仓表只能显示
     # "--"(2026-12-10 用户反馈"除了 Alpaca 其他没有收益率"就是这个)。
@@ -289,9 +295,12 @@ def update_strategy(st: dict, key: str, weights: dict, prices: dict,
         contrib.setdefault(s, 0.0)
         dc["v"].setdefault(s, 0.0)
     if last_w and last_px:
+        # 区间收益归**期间实际持有的权重 last_w**：权重只在快照时刻切换，
+        # 这次快照之前持有的是上一份组合。旧实现用新权重 w 乘整段涨跌，
+        # a/c 每天只取一次快照，碰到调仓日就会把全天涨跌记到新仓位上（失真）。
         ret = 0.0
         covered = 0.0
-        for s, wt in w.items():
+        for s, wt in last_w.items():
             p0, p1 = last_px.get(s), px.get(s)
             if p0 and p1 and p0 > 0:
                 c = wt * (p1 / p0 - 1)
@@ -302,8 +311,18 @@ def update_strategy(st: dict, key: str, weights: dict, prices: dict,
         # 只把"能取到前后价格"的部分计入，避免缺价当成 0 波动拉低净值
         a["nav"] = float(a.get("nav") or 0) * (1 + ret)
         a["last_cover"] = round(covered, 4)
+    # 本轮没取到价的**仍持有**标的保留上次基准价：否则旧版直接换成 px，
+    # 这段涨跌就永久丢了（下轮 p0 为空 → 跳过 → 之后再也不会补）。
+    # 新进标的没有旧基准，本期贡献 0，下一轮起才计入（口径不变）。
+    nlpx = {}
+    for s in w:
+        p = px.get(s)
+        if p:
+            nlpx[s] = p
+        elif s in last_w and last_px.get(s):
+            nlpx[s] = last_px[s]
     a["last_w"] = w
-    a["last_px"] = px
+    a["last_px"] = nlpx
     a["ts"] = (now or datetime.now(NY)).strftime("%Y-%m-%d %H:%M:%S")
     return a["nav"]
 
@@ -348,7 +367,16 @@ def freeze_anchor(st: dict, nav: float):
 
 
 def mark(st: dict, day: str | None = None):
-    """记一条当日快照（同一交易日只留最后一条）"""
+    """记一条日终快照（同一交易日只留最后一条）。
+
+    2026-12-20 起只允许在**日报发出前**（20:00/21:00 NY，a/b/c 都刚刷新、
+    Alpaca 权益刚重取）调用一次。旧版每轮轮询都 mark：
+      - 以纽约日历日 0 点切行，周日 21:00 开盘会写出"周日"幽灵行；
+      - 同日行被后续轮次不断覆盖（含 20:00 日报之后的 21:00-24:00 盘后），
+        下一天的"当日收益"拿到的分母与昨天日报展示的不是同一个值，
+        逐日收益之和与累计收益对不上。
+    现在一天一行、一次定稿，行内所有选手同一时刻取值。
+    """
     day = day or datetime.now(NY).strftime("%Y-%m-%d")
     row = {"d": day, "ts": datetime.now(NY).strftime("%H:%M")}
     for k, a in st["athletes"].items():
@@ -359,6 +387,17 @@ def mark(st: dict, day: str | None = None):
     else:
         h.append(row)
     st["history"] = h[-400:]
+
+
+def reset_day_contrib(st: dict):
+    """日报发完后清零"当日贡献"（与日终快照同一节拍）。
+
+    下一个交易日的"当日贡献" = 从上一条快照到新快照之间累计的 Σw·Δp，
+    与标题"当日收益"（两条 history 之比）同区间、可加总对齐。
+    """
+    for a in (st.get("athletes") or {}).values():
+        if isinstance(a, dict):
+            a["day_contrib"] = {"d": "", "v": {}}
 
 
 # ---------------- 输出 ----------------
