@@ -75,6 +75,7 @@ jobs:
           STRATEGY_CONF:      ${{ secrets.STRATEGY_CONF }}
           EXEC_KEY:           ${{ secrets.EXEC_KEY }}
           EXEC_SECRET:        ${{ secrets.EXEC_SECRET }}
+          EXEC_ACCOUNTS:      ${{ secrets.EXEC_ACCOUNTS }}
           NOTIFY_URL:         ${{ secrets.NOTIFY_URL }}
           NOTIFY_URL_2:       ${{ secrets.NOTIFY_URL_2 }}
           NOTIFY_CHAT:        ${{ secrets.NOTIFY_CHAT }}
@@ -127,6 +128,7 @@ jobs:
           STRATEGY_CONF:      ${{ secrets.STRATEGY_CONF }}
           EXEC_KEY:           ${{ secrets.EXEC_KEY }}
           EXEC_SECRET:        ${{ secrets.EXEC_SECRET }}
+          EXEC_ACCOUNTS:      ${{ secrets.EXEC_ACCOUNTS }}
           NOTIFY_URL:         ${{ secrets.NOTIFY_URL }}
           NOTIFY_URL_2:       ${{ secrets.NOTIFY_URL_2 }}
           NOTIFY_CHAT:        ${{ secrets.NOTIFY_CHAT }}

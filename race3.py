@@ -170,6 +170,9 @@ def load() -> dict:
             blank = _blank()["athletes"]
             for k, v in blank.items():
                 cur = st["athletes"].setdefault(k, v)
+                # 多账户条目自带的展示名(如 "Alpaca 实盘"/自定义 label)保留
+                if k.startswith("alpaca") and cur.get("acct"):
+                    continue
                 cur["name"] = v["name"]      # 展示名统一，旧账本里的旧名不再沿用
             st.setdefault("history", [])
             st.setdefault("t0", T0)
@@ -327,36 +330,99 @@ def update_strategy(st: dict, key: str, weights: dict, prices: dict,
     return a["nav"]
 
 
-def set_alpaca(st: dict, equity: float):
-    a = st["athletes"]["alpaca"]
+def set_alpaca(st: dict, equity: float, key: str = "alpaca"):
+    """刷新某 Alpaca 账户选手的净值。key 默认主账户 "alpaca"。"""
+    a = st["athletes"].get(key)
+    if not isinstance(a, dict):
+        a = st["athletes"].setdefault(key, {})
     a["nav"] = float(equity)
     a["ts"] = datetime.now(NY).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def reset_alpaca(nav: float, note: str = "账户切换: 从当前权益重新起算"):
+def reset_alpaca(nav: float, note: str = "账户切换: 从当前权益重新起算",
+                 key: str = "alpaca"):
     """执行账户切换(纸面 <-> 实盘)时重置 Alpaca 选手。
 
     两个账户的收益率不能拼成一条曲线: 清空该选手的历史净值/逐票贡献/
-    当日贡献, 以切换时的真实权益为起点重新起算; history 里旧的 alpaca
-    数值一并删除(否则"当日收益"会拿实盘权益去比纸面昨天的净值)。
+    当日贡献, 以切换时的真实权益为起点重新起算; history 里旧的
+    alpaca 数值一并删除(否则"当日收益"会拿实盘权益去比纸面昨天的净值)。
     设 adj 标记阻止 _adj_alpaca 再乘一次历史校正系数(幂等)。
     """
     r3 = load()
     ts = datetime.now(NY)
-    a = r3["athletes"].setdefault("alpaca", {})
+    a = r3["athletes"].setdefault(key, {})
+    keep = {k: a.get(k) for k in ("acct", "mode", "name", "label") if a.get(k)}
     a.clear()
     a.update({
-        "name": "Alpaca", "note": note,
+        "name": keep.get("name") or "Alpaca", "note": note,
         "base": float(nav), "nav": float(nav), "base_orig": float(nav),
         "frozen": False, "src": "real",
         "t0": ts.strftime("%Y-%m-%d %H:%M"),
         "adj": note,
     })
+    a.update(keep)
     for row in (r3.get("history") or []):
         if isinstance(row, dict):
-            row.pop("alpaca", None)
+            row.pop(key, None)
     save(r3)
     return r3
+
+
+def alpaca_key(acct_id: str, primary: bool) -> str:
+    """主账户占 "alpaca", 副账户各占 "alpaca_<id>"。"""
+    return "alpaca" if primary else ("alpaca_%s" % acct_id)
+
+
+def ensure_alpaca_account(st: dict, acct_id: str, live: bool, equity: float,
+                          t0: str, primary: bool, label: str = "") -> str:
+    """保证账本里有该 Alpaca 账户的 athlete 条目, 返回其键。
+
+    多账户约定: 主账户(实盘优先, 没有实盘就是配置首个)占 "alpaca" 键,
+    其他账户各占 "alpaca_<id>"。主账户换了归属时, 旧主账户连同 history
+    行里的净值列迁到 "alpaca_<旧id>" 保留(曲线不丢), 新主账户从当前
+    权益起算 —— 两个账户的真实资金不能拼成一条收益曲线。幂等。
+    """
+    ath = st.setdefault("athletes", {})
+    mode = "live" if live else "paper"
+    if not label:
+        label = "Alpaca" if primary else ("Alpaca " + acct_id)
+        if live:
+            label += " 实盘"
+
+    def _fresh():
+        return {"name": label, "note": "实盘镜像 b" if live else "纸面镜像 b",
+                "acct": acct_id, "mode": mode, "base": float(equity),
+                "nav": float(equity), "frozen": False, "src": "real",
+                "t0": t0}
+
+    if primary:
+        cur = ath.get("alpaca")
+        # 旧账本的 alpaca 条目没有 acct 字段, 归属最早的 "main" 账户
+        owner = (cur or {}).get("acct") or "main"
+        if not isinstance(cur, dict) or owner != acct_id:
+            if isinstance(cur, dict):
+                old_key = "alpaca_%s" % owner
+                if old_key not in ath:
+                    ath[old_key] = cur
+                    for row in (st.get("history") or []):
+                        if isinstance(row, dict) and "alpaca" in row:
+                            row[old_key] = row.pop("alpaca")
+            ath["alpaca"] = _fresh()
+        else:
+            cur["acct"] = acct_id
+            cur["mode"] = mode
+            cur["name"] = label
+        return "alpaca"
+
+    key = "alpaca_%s" % acct_id
+    a = ath.get(key)
+    if not isinstance(a, dict):
+        ath[key] = _fresh()
+    else:
+        a["acct"] = acct_id
+        a["mode"] = mode
+        a["name"] = label
+    return key
 
 
 def freeze_anchor(st: dict, nav: float):
@@ -451,11 +517,27 @@ def day_ret_of(st: dict, key: str) -> float | None:
 ORDER = ("alpaca", "sa", "sb")
 
 
+def _order_keys(st: dict) -> list:
+    """展示顺序: 主账户 alpaca → 其他 Alpaca 账户(alpaca_<id>) → sa → sb。
+
+    多账户(2026-12-23): 每个跟单账户各占一个 alpaca* 选手, 主账户(实盘
+    优先)是 "alpaca", 其余是 "alpaca_<id>"。
+    """
+    ks = ["alpaca"]
+    for k in (st.get("athletes") or {}):
+        if isinstance(k, str) and k.startswith("alpaca_") and k not in ks:
+            ks.append(k)
+    for k in ("sa", "sb"):
+        if k not in ks:
+            ks.append(k)
+    return ks
+
+
 def rows(st: dict) -> list:
     """每位选手一行。same=True 表示与主赛同一个起点(2026-10-21)，
     只有同起点的选手之间才比"领先"，否则就是拿 1 天比 48 天，纯误导。"""
     out = []
-    for k in ORDER:
+    for k in _order_keys(st):
         a = st["athletes"].get(k) or {}
         r = ret_of(a)
         if r is None:
