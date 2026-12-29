@@ -79,6 +79,7 @@ jobs:
           NOTIFY_URL:         ${{ secrets.NOTIFY_URL }}
           NOTIFY_URL_2:       ${{ secrets.NOTIFY_URL_2 }}
           NOTIFY_CHAT:        ${{ secrets.NOTIFY_CHAT }}
+          DATA_FEED:          ${{ vars.DATA_FEED || 'iex' }}
         run: |
           rm -rf /tmp/qdata && (cp -r data /tmp/qdata 2>/dev/null || mkdir -p /tmp/qdata)
           rm -f /tmp/qdata/*.enc
@@ -132,6 +133,7 @@ jobs:
           NOTIFY_URL:         ${{ secrets.NOTIFY_URL }}
           NOTIFY_URL_2:       ${{ secrets.NOTIFY_URL_2 }}
           NOTIFY_CHAT:        ${{ secrets.NOTIFY_CHAT }}
+          DATA_FEED:          ${{ vars.DATA_FEED || 'iex' }}
         run: python session.py
 
       - name: Lock state

@@ -92,6 +92,11 @@ else:
 IS_LIVE = "paper-api" not in BASE
 MODE = "live" if IS_LIVE else "paper"
 DATA = "https://data.alpaca.markets/v2"
+# 行情源: 默认免费 IEX(盘前只有 8:00-9:30 ET 且有成交的票才有报价,
+# 4:00-8:00 ET / 隔夜完全无数据, 会被报价陈旧护栏拦下)。订阅 Alpaca
+# Algo Trader Plus 后把仓库 Variable DATA_FEED 设为 sip 即可拿到全市场
+# 盘前报价, 盘前也能按买1/卖1 挂单。
+DATA_FEED = (os.environ.get("DATA_FEED", "iex").strip().lower() or "iex")
 
 
 # ---- 多跟单账户 (2026-12-23) -------------------------------------------
@@ -478,7 +483,7 @@ def quotes_of(syms: list) -> dict:
         chunk = todo[i:i + SNAPSHOT_BATCH]
         try:
             r = SESSION.get(f"{DATA}/stocks/snapshots", headers=_hdr(),
-                            params={"symbols": ",".join(chunk), "feed": "iex"},
+                            params={"symbols": ",".join(chunk), "feed": DATA_FEED},
                             timeout=15)
             if r.status_code != 200:
                 continue
@@ -507,7 +512,7 @@ def quote_of(sym) -> dict:
     """
     try:
         r = SESSION.get(f"{DATA}/stocks/{sym}/snapshot",
-                        headers=_hdr(), params={"feed": "iex"}, timeout=15)
+                        headers=_hdr(), params={"feed": DATA_FEED}, timeout=15)
         if r.status_code != 200:
             return {"ok": False}
         return _parse_snapshot(r.json() or {})
@@ -520,7 +525,7 @@ def adv_dollars(sym) -> float:
     """30 日均日成交额 (美元)"""
     try:
         r = SESSION.get(f"{DATA}/stocks/{sym}/bars", headers=_hdr(),
-                        params={"timeframe": "1Day", "limit": 30, "feed": "iex"},
+                        params={"timeframe": "1Day", "limit": 30, "feed": DATA_FEED},
                         timeout=15)
         if r.status_code != 200:
             return 0.0
@@ -762,6 +767,12 @@ def _order_one(st: dict, sym: str, desired: int, held: dict, oo: dict,
     if side == "buy":
         cash = st.get("_cash")
         if cash is not None and qty * px_est > cash * 0.98:
+            if st.get("_sell_wait"):
+                _note_skip(st, sym, "wait-cash")
+                print(f"[WAIT-CASH] {sym} 需买 {qty} 股(约 ${qty*px_est:,.0f}), "
+                      f"可用现金 ${cash:,.0f} 不足; 本轮有卖出在途, "
+                      f"不缩量抢跑, 等回款后下一轮整单买")
+                return
             afford = int(cash * 0.98 / px_est) if px_est > 0 else 0
             if afford <= 0:
                 _note_skip(st, sym, "cash")
@@ -928,6 +939,14 @@ def execute(st: dict, now_ny, equity: float):
         if sym not in targets:
             work[sym] = 0
             print(f"[CLEANUP] {sym} 不在同步目标中, 计划清仓 {held[sym]} 股")
+
+    # 2026-12-29: 本轮有"要卖的票"(减仓/清仓)或已有卖单挂在外面时, 现金不足
+    # 的买单不缩量抢跑 —— 以前 cash 只够 1 股就先买 1 股, 用户在 Alpaca 看到
+    # "通知 16.9->18.5 却只成交 1 股"; 其实余下资金要靠卖单回款, 等卖单成交
+    # 下一轮就能整单买。见 _order_one 的 WAIT-CASH。
+    st["_sell_wait"] = (
+        any(work[sym] < held.get(sym, 0) for sym in work)
+        or any(o.get("side") == "sell" for o in oo_raw))
 
     # ---- 一轮一次批量取全部待处理标的的盘口, 同一点报价 ----
     quotes = quotes_of(list(work))
@@ -1113,7 +1132,7 @@ def day_close(sym: str, day: str):
         bars = (data_get(f"/stocks/{sym}/bars",
                          params={"timeframe": "1Day", "start": day,
                                  "end": day, "limit": 10,
-                                 "adjustment": "split", "feed": "iex"}
+                                 "adjustment": "split", "feed": DATA_FEED}
                          ).get("bars") or [])
         for b in bars:
             if str(b.get("t", "")).startswith(day):
@@ -1201,7 +1220,7 @@ def day_series(sym: str, start: str = "2026-10-21"):
         bars = (data_get(f"/stocks/{sym}/bars",
                          params={"timeframe": "1Day", "start": start,
                                  "limit": 100, "adjustment": "split",
-                                 "feed": "iex"}).get("bars") or [])
+                                 "feed": DATA_FEED}).get("bars") or [])
         return {str(b.get("t", ""))[:10]: float(b["c"]) for b in bars}
     except Exception as e:
         print(f"[SERIES] {sym} 日线失败: {type(e).__name__}: {e}")
